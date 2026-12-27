@@ -1,0 +1,256 @@
+// Package robot maps the Reachy Mini motor bus: ids, registers, unit conversion.
+package robot
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/dxl"
+)
+
+// XL330 control-table registers (reference/rustypot/src/servo/dynamixel/xl330.rs).
+// 48 is max and 52 is min, not the order one would expect.
+const (
+	RegMaxPositionLimit    uint16 = 48
+	RegMinPositionLimit    uint16 = 52
+	RegTorqueEnable        uint16 = 64
+	RegProfileAcceleration uint16 = 108
+	RegProfileVelocity     uint16 = 112
+	RegGoalPosition        uint16 = 116
+	RegMoving              uint16 = 122
+	RegPresentPosition     uint16 = 132
+)
+
+const Baud = 1_000_000
+
+type Motor struct {
+	Name string
+	ID   byte
+}
+
+// Bus layout from reachy_mini/assets/config/hardware_config.yaml.
+var Motors = []Motor{
+	{"body_rotation", 10},
+	{"stewart_1", 11},
+	{"stewart_2", 12},
+	{"stewart_3", 13},
+	{"stewart_4", 14},
+	{"stewart_5", 15},
+	{"stewart_6", 16},
+	{"right_antenna", 17},
+	{"left_antenna", 18},
+}
+
+// Ticks per revolution of the output shaft.
+const TicksPerRev = 4096
+
+func RadToTicks(rad float64) int32 {
+	return int32(math.Round(TicksPerRev * (math.Pi + rad) / (2 * math.Pi)))
+}
+
+func TicksToRad(ticks int32) float64 {
+	return 2*math.Pi*float64(ticks)/TicksPerRev - math.Pi
+}
+
+// Robot owns the serial bus; all methods are safe for concurrent use.
+type Robot struct {
+	mu  sync.Mutex
+	bus *dxl.Bus
+}
+
+func Open(path string) (*Robot, error) {
+	bus, err := dxl.Open(path, Baud)
+	if err != nil {
+		return nil, err
+	}
+	return &Robot{bus: bus}, nil
+}
+
+func (r *Robot) Close() error { return r.bus.Close() }
+
+func (r *Robot) Ping(id byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bus.Ping(id)
+}
+
+func (r *Robot) SetTorque(id byte, on bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var v byte
+	if on {
+		v = 1
+	}
+	return r.bus.WriteU8(id, RegTorqueEnable, v)
+}
+
+func (r *Robot) TorqueEnabled(id byte) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, err := r.bus.ReadU8(id, RegTorqueEnable)
+	return v != 0, err
+}
+
+// SetProfile caps velocity (0.229 rpm units) and acceleration for the next moves.
+func (r *Robot) SetProfile(id byte, velocity, acceleration uint32) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.bus.WriteU32(id, RegProfileVelocity, velocity); err != nil {
+		return err
+	}
+	return r.bus.WriteU32(id, RegProfileAcceleration, acceleration)
+}
+
+func (r *Robot) PresentPosition(id byte) (int32, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bus.ReadI32(id, RegPresentPosition)
+}
+
+// PositionLimits reads the angle range the firmware enforces on goals.
+func (r *Robot) PositionLimits(id byte) (min, max int32, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	max, err = r.bus.ReadI32(id, RegMaxPositionLimit)
+	if err != nil {
+		return 0, 0, err
+	}
+	min, err = r.bus.ReadI32(id, RegMinPositionLimit)
+	return min, max, err
+}
+
+func clampTicks(v, min, max int32) int32 {
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+func (r *Robot) Moving(id byte) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, err := r.bus.ReadU8(id, RegMoving)
+	return v != 0, err
+}
+
+// GotoTicks writes a goal position; torque must already be enabled.
+func (r *Robot) GotoTicks(id byte, ticks int32) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bus.WriteU32(id, RegGoalPosition, uint32(ticks))
+}
+
+// GoalTicks reads back the current goal position.
+func (r *Robot) GoalTicks(id byte) (int32, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bus.ReadI32(id, RegGoalPosition)
+}
+
+// MoveRad moves one motor to an absolute angle, first syncing goal to present
+// so enabling torque cannot make it jump. Velocity/acceleration are profile caps.
+func (r *Robot) MoveRad(id byte, rad float64, velocity, acceleration uint32) error {
+	if err := r.SetProfile(id, velocity, acceleration); err != nil {
+		return err
+	}
+	present, err := r.PresentPosition(id)
+	if err != nil {
+		return err
+	}
+	if err := r.GotoTicks(id, present); err != nil {
+		return err
+	}
+	if err := r.SetTorque(id, true); err != nil {
+		return err
+	}
+	return r.GotoTicks(id, RadToTicks(rad))
+}
+
+// State is one motor's report for the REST API.
+type State struct {
+	Name         string  `json:"name"`
+	ID           byte    `json:"id"`
+	Online       bool    `json:"online"`
+	PresentTicks int32   `json:"present_ticks"`
+	PresentRad   float64 `json:"present_rad"`
+	GoalTicks    int32   `json:"goal_ticks"`
+	TorqueOn     bool    `json:"torque_on"`
+}
+
+// State reads one motor; the returned State has Online=false when it does not answer.
+func (r *Robot) State(id byte) (State, error) {
+	name, err := MotorName(id)
+	if err != nil {
+		return State{}, err
+	}
+	s := State{Name: name, ID: id}
+	if err := r.Ping(id); err != nil {
+		return s, err
+	}
+	s.Online = true
+	if p, err := r.PresentPosition(id); err == nil {
+		s.PresentTicks, s.PresentRad = p, TicksToRad(p)
+	}
+	if g, err := r.GoalTicks(id); err == nil {
+		s.GoalTicks = g
+	}
+	if t, err := r.TorqueEnabled(id); err == nil {
+		s.TorqueOn = t
+	}
+	return s, nil
+}
+
+// Scan reports every motor on the bus.
+func (r *Robot) Scan() []State {
+	out := make([]State, 0, len(Motors))
+	for _, m := range Motors {
+		s, _ := r.State(m.ID)
+		out = append(out, s)
+	}
+	return out
+}
+
+// ErrNotSettled reports a move that did not reach its goal within the timeout.
+var ErrNotSettled = errors.New("robot: move did not settle")
+
+// WaitSettled polls until present position is within tol ticks of goal.
+func (r *Robot) WaitSettled(id byte, goal, tol int32, timeout time.Duration) (int32, error) {
+	deadline := time.Now().Add(timeout)
+	var now int32
+	for {
+		p, err := r.PresentPosition(id)
+		if err != nil {
+			return 0, err
+		}
+		now = p
+		if abs32(now-goal) <= tol {
+			return now, nil
+		}
+		if time.Now().After(deadline) {
+			return now, ErrNotSettled
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func MotorName(id byte) (string, error) {
+	for _, m := range Motors {
+		if m.ID == id {
+			return m.Name, nil
+		}
+	}
+	return "", fmt.Errorf("robot: unknown motor id %d", id)
+}

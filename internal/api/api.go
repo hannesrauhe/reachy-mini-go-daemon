@@ -1,0 +1,695 @@
+// Package api serves the REST surface over the motor bus.
+package api
+
+import (
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/kin"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
+)
+
+//go:embed openapi.json
+var openapiJSON []byte
+
+// Actuator is what the API needs from the bus; *robot.Robot implements it.
+type Actuator interface {
+	Scan() []robot.State
+	SetTorque(id byte, on bool) error
+	PresentPosition(id byte) (int32, error)
+	MoveRad(id byte, rad float64, velocity, acceleration uint32) error
+	WaitSettled(id byte, goal, tol int32, timeout time.Duration) (int32, error)
+	HeadPresent() ([7]float64, error)
+	HeadMoveInterp(q [7]float64, velocity, acceleration uint32, duration, step time.Duration) ([]robot.Nudge, error)
+	HeadResidual(q [7]float64) (int32, error)
+}
+
+type Server struct {
+	robot Actuator
+	cfg   Config
+	// moveMu is held for the full duration of a move, settle polling included.
+	moveMu sync.Mutex
+}
+
+func New(r Actuator, cfg Config) *Server { return &Server{robot: r, cfg: cfg} }
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(openapiJSON)
+	})
+	mux.HandleFunc("GET /motors", s.handleScan)
+	mux.HandleFunc("POST /antennas", s.handleAntennas)
+	mux.HandleFunc("POST /antennas/torque", s.handleAntennaTorque)
+	mux.HandleFunc("POST /body", s.handleBody)
+	mux.HandleFunc("POST /head/goto", s.handleHeadGoto)
+	mux.HandleFunc("POST /home", s.handleHome)
+	mux.HandleFunc("POST /sleep", s.handleSleep)
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	fmt.Fprintln(w, "ok")
+}
+
+func (s *Server) handleScan(w http.ResponseWriter, _ *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	writeJSON(w, s.robot.Scan())
+}
+
+// Joint groups the API commands as units: antennas swing freely and body yaw is
+// a single DOF, so both are safe alone; the six stewart legs drive one rigid
+// plate and move only together, via /head/goto.
+const (
+	bodyID       = 10
+	rightAntenna = 17
+	leftAntenna  = 18
+)
+
+const (
+	settleTol       = 30 // ticks, ~0.046 rad; reported as "settled", never a failure on its own
+	restStableTicks = 2  // residual drift this small between polls means the head is at rest
+)
+
+// radPerSecPerUnit converts a Dynamixel profile-velocity unit to rad/s.
+const radPerSecPerUnit = 0.229 / 60 * 2 * math.Pi
+
+// Config bounds how fast the daemon moves and how long it waits for a move.
+// A move's speed is derived from its duration, so there is no velocity knob.
+type Config struct {
+	VelocityMin     uint32
+	VelocityMax     uint32
+	DefaultDuration time.Duration
+	SettleTolerance float64
+	SettleAllowance time.Duration
+}
+
+func DefaultConfig() Config {
+	return Config{
+		VelocityMin:     1,
+		VelocityMax:     100,
+		DefaultDuration: 2 * time.Second,
+		SettleTolerance: 1.5,
+		SettleAllowance: time.Second,
+	}
+}
+
+// planMotion picks a profile velocity so the binding motor covers travel (rad)
+// in about dur, clamped to the configured range, and returns the duration that
+// velocity actually achieves. Clamping the velocity is what clamps the duration:
+// a request faster than VelocityMax or slower than VelocityMin falls back
+// silently and the returned duration says what really happens.
+func (c Config) planMotion(travel float64, dur time.Duration) (uint32, time.Duration) {
+	if dur <= 0 {
+		dur = c.DefaultDuration
+	}
+	if travel <= 0 {
+		return c.VelocityMin, 0
+	}
+	v := uint32(math.Round(travel / dur.Seconds() / radPerSecPerUnit))
+	if v < c.VelocityMin {
+		v = c.VelocityMin
+	}
+	if v > c.VelocityMax {
+		v = c.VelocityMax
+	}
+	if v == 0 {
+		v = 1
+	}
+	teff := time.Duration(travel / (float64(v) * radPerSecPerUnit) * float64(time.Second))
+	return v, teff
+}
+
+// writeDeadline bounds the wait after a single-goal write, whose whole travel is
+// still ahead of it when the write returns.
+func (c Config) writeDeadline(teff time.Duration) time.Duration {
+	return time.Duration(float64(teff)*c.SettleTolerance) + c.SettleAllowance
+}
+
+// settleDeadline bounds the rest-detection poll after an interpolated glide,
+// which has already spent its travel time.
+func (c Config) settleDeadline() time.Duration {
+	return time.Duration(c.SettleTolerance * float64(c.SettleAllowance))
+}
+
+type moveRequest struct {
+	Rad      float64 `json:"rad"`
+	Duration float64 `json:"duration"`
+}
+
+// moveSingle drives a group of motors to absolute angles in one profiled write.
+// The speed is derived from the requested duration and the farthest motor, and
+// the settle wait is scaled to the travel, so a long swing is not mistaken for a
+// stall. It returns the duration the move actually takes.
+func (s *Server) moveSingle(w http.ResponseWriter, cmd map[byte]float64, dur time.Duration) (time.Duration, bool) {
+	var travel float64
+	for id, rad := range cmd {
+		p, err := s.robot.PresentPosition(id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return 0, false
+		}
+		if d := math.Abs(rad - robot.TicksToRad(p)); d > travel {
+			travel = d
+		}
+	}
+	vel, teff := s.cfg.planMotion(travel, dur)
+	for id, rad := range cmd {
+		if err := s.robot.MoveRad(id, rad, vel, 0); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return teff, false
+		}
+	}
+	deadline := s.cfg.writeDeadline(teff)
+	for id, rad := range cmd {
+		_, err := s.robot.WaitSettled(id, robot.RadToTicks(rad), settleTol, deadline)
+		if errors.Is(err, robot.ErrNotSettled) {
+			http.Error(w, err.Error(), http.StatusGatewayTimeout)
+			return teff, false
+		} else if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return teff, false
+		}
+	}
+	return teff, true
+}
+
+func (s *Server) handleBody(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	var body moveRequest
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !s.lockMove(w) {
+		return
+	}
+	defer s.moveMu.Unlock()
+	teff, ok := s.moveSingle(w, map[byte]float64{bodyID: body.Rad}, time.Duration(body.Duration*float64(time.Second)))
+	if !ok {
+		return
+	}
+	now, err := s.robot.PresentPosition(bodyID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"present_ticks": now,
+		"present_rad":   robot.TicksToRad(now),
+		"duration":      teff.Seconds(),
+	})
+}
+
+// antennaRequest moves either or both antennas; an omitted field leaves that
+// antenna where it is.
+type antennaRequest struct {
+	Left     *float64 `json:"left"`
+	Right    *float64 `json:"right"`
+	Duration float64  `json:"duration"`
+}
+
+func (s *Server) handleAntennas(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	var body antennaRequest
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if body.Left == nil && body.Right == nil {
+		http.Error(w, "left or right required", http.StatusBadRequest)
+		return
+	}
+	cmd := map[byte]float64{}
+	if body.Right != nil {
+		cmd[rightAntenna] = *body.Right
+	}
+	if body.Left != nil {
+		cmd[leftAntenna] = *body.Left
+	}
+	if !s.lockMove(w) {
+		return
+	}
+	defer s.moveMu.Unlock()
+	// Both goals are written before settling is confirmed, so the pair starts together.
+	if _, ok := s.moveSingle(w, cmd, time.Duration(body.Duration*float64(time.Second))); !ok {
+		return
+	}
+	fmt.Fprintln(w, "ok")
+}
+
+func (s *Server) handleAntennaTorque(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	var body struct {
+		On bool `json:"on"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	for _, id := range []byte{rightAntenna, leftAntenna} {
+		if err := s.robot.SetTorque(id, body.On); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	fmt.Fprintln(w, "ok")
+}
+
+// Body-yaw limits, matching the Python engine's inverse_kinematics_safe.
+const (
+	maxRelYaw   = 65 * math.Pi / 180
+	maxBodyYaw  = 160 * math.Pi / 180
+	maxHeadStep = 2.0 // rad; refuse a command that moves any leg further
+
+	interpStep  = 20 * time.Millisecond
+	maxDuration = 10 * time.Second
+)
+
+var (
+	kinOnce sync.Once
+	kinInst *kin.Kin
+	kinErr  error
+)
+
+func getKin() (*kin.Kin, error) {
+	kinOnce.Do(func() { kinInst, kinErr = kin.New() })
+	return kinInst, kinErr
+}
+
+type headRequest struct {
+	X        float64  `json:"x"`
+	Y        float64  `json:"y"`
+	Z        float64  `json:"z"`
+	Roll     float64  `json:"roll"`
+	Pitch    float64  `json:"pitch"`
+	Yaw      float64  `json:"yaw"`
+	BodyYaw  *float64 `json:"body_yaw"`
+	Duration float64  `json:"duration"`
+}
+
+// handleHeadGoto moves the whole head to an absolute pose. The command is the
+// closed-form IK of the requested pose; FK is never used to decide the move, so
+// the branch ambiguity in FK cannot cause a wrong command. A per-leg delta guard
+// refuses targets that would swing any leg more than maxHeadStep from where it is.
+func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	var body headRequest
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	d := time.Duration(body.Duration * float64(time.Second))
+	if d > maxDuration {
+		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+		return
+	}
+	if !s.lockMove(w) {
+		return
+	}
+	defer s.moveMu.Unlock()
+
+	present, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	// body_yaw omitted means "keep the torso where it is", so a caller does not
+	// have to read and echo the current yaw just to avoid spinning the body.
+	bodyYaw := present[0]
+	if body.BodyYaw != nil {
+		bodyYaw = *body.BodyYaw
+	}
+
+	k, err := getKin()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	pose := kin.PoseXYZRPY(body.X, body.Y, body.Z, body.Roll, body.Pitch, body.Yaw)
+	q, err := k.IKSafe(pose, bodyYaw, maxRelYaw, maxBodyYaw)
+	if errors.Is(err, kin.ErrUnreachable) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if worst, bad := maxLegDelta(present, q); bad {
+		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f); command a closer pose", worst, maxHeadStep), http.StatusConflict)
+		return
+	}
+
+	nudges, residual, teff, moved := s.moveTo(w, q, d)
+	if !moved {
+		return
+	}
+	// present_joints is read after the move so it says where the head ended up;
+	// the pre-move reading is only what the guard was checked against.
+	after, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, headReport(q, present, after, nudges, residual, teff))
+}
+
+// moveTo glides the head to q over dur and waits for it to come to rest, writing
+// the failure response itself: a bus error, or 504 when the head is still
+// travelling at the deadline. moved=false means the caller must return. The glide
+// is the clock, so dur is the effective duration; the profile velocity is pinned
+// high so the legs track the ramp rather than lag it. A head sagging a few ticks
+// under gravity is at rest, and the caller decides whether that is close enough.
+func (s *Server) moveTo(w http.ResponseWriter, q [7]float64, dur time.Duration) ([]robot.Nudge, int32, time.Duration, bool) {
+	if dur <= 0 {
+		dur = s.cfg.DefaultDuration
+	}
+	nudges, err := s.robot.HeadMoveInterp(q, s.cfg.VelocityMax, 0, dur, interpStep)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return nil, 0, dur, false
+	}
+	residual, atRest, err := s.waitRest(q, s.cfg.settleDeadline())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return nudges, 0, dur, false
+	}
+	if !atRest && residual > settleTol {
+		writeJSONStatus(w, http.StatusGatewayTimeout, map[string]any{
+			"error": "head still moving at deadline", "residual_ticks": residual,
+			"target_joints": q, "nudges": nudges,
+		})
+		return nudges, residual, dur, false
+	}
+	return nudges, residual, dur, true
+}
+
+// waitRest polls until the residual stops changing (the head is at rest, possibly
+// sagging short of goal), reaches the goal, or the deadline passes.
+func (s *Server) waitRest(q [7]float64, budget time.Duration) (int32, bool, error) {
+	deadline := time.Now().Add(budget)
+	prev := int32(-1)
+	stable := 0
+	for {
+		residual, err := s.robot.HeadResidual(q)
+		if err != nil {
+			return 0, false, err
+		}
+		if prev >= 0 && abs32(residual-prev) <= restStableTicks {
+			stable++
+		} else {
+			stable = 0
+		}
+		atRest := stable >= 2
+		if atRest || residual <= settleTol || time.Now().After(deadline) {
+			return residual, atRest, nil
+		}
+		prev = residual
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// headReport is the body of a finished head move.
+func headReport(target, before, after [7]float64, nudges []robot.Nudge, residual int32, dur time.Duration) map[string]any {
+	return map[string]any{
+		"target_joints": target, "present_joints": after,
+		"present_before_joints": before, "nudges": nudges,
+		"settled": residual <= settleTol, "residual_ticks": residual,
+		"duration": dur.Seconds(),
+	}
+}
+
+// Predefined poses, matching the official daemon's constants. Sleep is a limp
+// resting pose rather than an IK solution, so its joints are copied verbatim;
+// home is the neutral IK solution and is computed. Antennas are [right, left].
+var (
+	sleepJoints   = [7]float64{0, -0.9848156658225817, 1.2624661884298831, -0.24390294527381684, 0.20555342557667577, -1.2363885150358267, 1.0032234352772091}
+	sleepAntennas = [2]float64{-3.05, 3.05}
+	homeAntennas  = [2]float64{-0.1745, 0.1745}
+)
+
+// homeJoints is the pose the official daemon calls INIT: IK of the identity head pose.
+func homeJoints() ([7]float64, error) {
+	k, err := getKin()
+	if err != nil {
+		return [7]float64{}, err
+	}
+	q, err := k.IK(kin.PoseXYZRPY(0, 0, 0, 0, 0, 0), 0)
+	if err != nil {
+		return [7]float64{}, err
+	}
+	return [7]float64{0, q[0], q[1], q[2], q[3], q[4], q[5]}, nil
+}
+
+// poseRequest is the optional body of the pose shortcuts.
+type poseRequest struct {
+	Duration float64 `json:"duration"`
+}
+
+func (s *Server) parsePoseDuration(w http.ResponseWriter, req *http.Request) (time.Duration, bool) {
+	var body poseRequest
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return 0, false
+	}
+	d := time.Duration(body.Duration * float64(time.Second))
+	if d == 0 {
+		d = s.cfg.DefaultDuration
+	}
+	if d > maxDuration {
+		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+		return 0, false
+	}
+	return d, true
+}
+
+// handleHome stands the robot at the neutral pose. Every commanded leg position
+// is within the swing guard of home, so one glide reaches it from anywhere.
+func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	d, ok := s.parsePoseDuration(w, req)
+	if !ok {
+		return
+	}
+	home, err := homeJoints()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !s.lockMove(w) {
+		return
+	}
+	defer s.moveMu.Unlock()
+
+	before, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if worst, bad := maxLegDelta(before, home); bad {
+		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f)", worst, maxHeadStep), http.StatusConflict)
+		return
+	}
+	nudges, residual, teff, moved := s.moveTo(w, home, d)
+	if !moved {
+		return
+	}
+	if late, _, err := s.parkAntennas(homeAntennas, d); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	} else if late != "" {
+		http.Error(w, late+" did not reach its goal", http.StatusGatewayTimeout)
+		return
+	}
+	after, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, headReport(home, before, after, nudges, residual, teff))
+}
+
+// handleSleep lies the robot down and cuts torque, leaving it limp like a fresh
+// boot. The sleep pose can sit further than the guard allows from a cranked
+// head, so the move routes through home, which is always within reach. Once the
+// move is committed, torque is cut on every exit path — a stall or a fold that
+// stops short is reported, but never leaves the robot powered.
+func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	d, ok := s.parsePoseDuration(w, req)
+	if !ok {
+		return
+	}
+	if !s.lockMove(w) {
+		return
+	}
+	defer s.moveMu.Unlock()
+
+	before, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var home [7]float64
+	if _, bad := maxLegDelta(before, sleepJoints); bad {
+		home, err = homeJoints()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if worst, bad := maxLegDelta(before, home); bad {
+			http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f)", worst, maxHeadStep), http.StatusConflict)
+			return
+		}
+	}
+
+	// Committed: from here the robot ends limp, whatever the moves report.
+	defer func() {
+		for _, m := range robot.Motors {
+			_ = s.robot.SetTorque(m.ID, false)
+		}
+	}()
+
+	if home != ([7]float64{}) {
+		if _, _, _, moved := s.moveTo(w, home, d); !moved {
+			return
+		}
+		before, err = s.robot.HeadPresent()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	nudges, residual, teff, moved := s.moveTo(w, sleepJoints, d)
+	if !moved {
+		return
+	}
+	late, _, err := s.parkAntennas(sleepAntennas, d)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	after, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := headReport(sleepJoints, before, after, nudges, residual, teff)
+	out["torque_on"] = false
+	if late != "" {
+		out["antenna_warning"] = late + " stopped short of its folded goal"
+	}
+	writeJSON(w, out)
+}
+
+// parkAntennas drives both antennas to [right, left] at a speed derived from dur
+// and their travel, then waits for the pair. It returns the name of an antenna
+// that stopped short of goal ("" when both settled), the duration the move takes,
+// and a bus error.
+func (s *Server) parkAntennas(rad [2]float64, dur time.Duration) (string, time.Duration, error) {
+	ids := [2]byte{rightAntenna, leftAntenna}
+	var travel float64
+	for i, id := range ids {
+		p, err := s.robot.PresentPosition(id)
+		if err != nil {
+			return "", 0, err
+		}
+		if d := math.Abs(rad[i] - robot.TicksToRad(p)); d > travel {
+			travel = d
+		}
+	}
+	vel, teff := s.cfg.planMotion(travel, dur)
+	for i, id := range ids {
+		if err := s.robot.MoveRad(id, rad[i], vel, 0); err != nil {
+			return "", teff, err
+		}
+	}
+	deadline := s.cfg.writeDeadline(teff)
+	late := ""
+	for i, id := range ids {
+		_, err := s.robot.WaitSettled(id, robot.RadToTicks(rad[i]), settleTol, deadline)
+		switch {
+		case errors.Is(err, robot.ErrNotSettled):
+			if late == "" {
+				late, _ = robot.MotorName(id)
+			}
+		case err != nil:
+			return "", teff, err
+		}
+	}
+	return late, teff, nil
+}
+
+// lockMove takes the single move slot; a request arriving while another move is
+// running is refused immediately, with the current positions to act on.
+func (s *Server) lockMove(w http.ResponseWriter) bool {
+	if s.moveMu.TryLock() {
+		return true
+	}
+	writeJSONStatus(w, http.StatusLocked, map[string]any{
+		"error": "move in progress", "motors": s.robot.Scan(),
+	})
+	return false
+}
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// maxLegDelta reports the largest stewart-leg swing between two joint vectors.
+// Body yaw is excluded: the cap exists because the six legs drive one rigid
+// plate and can bind, which does not apply to the single torso motor.
+func maxLegDelta(from, to [7]float64) (float64, bool) {
+	var worst float64
+	for i := 1; i < len(from); i++ {
+		if d := math.Abs(to[i] - from[i]); d > worst {
+			worst = d
+		}
+	}
+	return worst, worst > maxHeadStep
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
