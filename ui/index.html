@@ -59,16 +59,17 @@
     <span class="hint" x-text="poseNote"></span>
   </div>
 
+  <!-- The robot's axes run opposite to the pad: looking up is negative pitch, left is positive yaw. -->
   <div class="pad">
-    <button class="up"    @click="nudge(step, 0)"      :disabled="busy" title="pitch up">&#9650;</button>
-    <button class="left"  @click="nudge(0, -step)"     :disabled="busy" title="yaw left">&#9664;</button>
-    <button class="right" @click="nudge(0, step)"      :disabled="busy" title="yaw right">&#9654;</button>
-    <button class="down"  @click="nudge(-step, 0)"     :disabled="busy" title="pitch down">&#9660;</button>
+    <button class="up"    @click="nudge(-step, 0)"     :disabled="busy" title="pitch up">&#9650;</button>
+    <button class="left"  @click="nudge(0, step)"      :disabled="busy" title="yaw left">&#9664;</button>
+    <button class="right" @click="nudge(0, -step)"     :disabled="busy" title="yaw right">&#9654;</button>
+    <button class="down"  @click="nudge(step, 0)"      :disabled="busy" title="pitch down">&#9660;</button>
   </div>
 
   <p class="status" :class="tone" x-text="status"></p>
-  <p class="hint">Arrow keys do the same as the pad. The daemon holds the torso still, so
-    only the neck moves.</p>
+  <p class="hint">Arrow keys do the same as the pad. A left/right press splits the turn
+    between neck and torso, so the head leads and the body follows.</p>
 </main>
 
 <script>
@@ -78,13 +79,16 @@ document.addEventListener('alpine:init', () => {
     // is editable for pointing a browser straight at a bare daemon.
     base: localStorage.getItem('reachyBase') || '/api',
     step: 0.1,
-    // Chosen so no press can reach a pose the IK guard would refuse: the neck
-    // spans roughly +/-65 deg against the torso, which is held here.
-    maxPitch: 0.35, maxYaw: 1.0,
-    nudgeDuration: 0.4,
+    maxPitch: 0.35,
+    // The neck leads a turn up to maxNeck and the torso carries the rest, so the
+    // torso keeps moving after the neck is full. maxYaw is only a display bound;
+    // the estimate is synced from the server's reported pose, so the torso runs to
+    // the server's own limit rather than stopping here.
+    maxYaw: 3.1, maxNeck: 0.7, torsoShare: 0.4,
+    nudgeDuration: 0.15,
 
-    pose: { pitch: 0, yaw: 0 },
-    acked: { pitch: 0, yaw: 0 },
+    pose: { pitch: 0, yaw: 0, torso: 0 },
+    acked: { pitch: 0, yaw: 0, torso: 0 },
     pending: null,
     busy: false,
     asleep: false,
@@ -108,7 +112,7 @@ document.addEventListener('alpine:init', () => {
     get poseNote() {
       const d = (r) => Math.round(r * 180 / Math.PI)
       return this.asleep ? 'asleep — Home first, or any arrow wakes it'
-                         : `pitch ${d(this.pose.pitch)}°, yaw ${d(this.pose.yaw)}°`
+                         : `pitch ${d(this.pose.pitch)}°, head ${d(this.pose.yaw)}°, torso ${d(this.pose.torso)}°`
     },
 
     save() { localStorage.setItem('reachyBase', this.base); this.reloadCam() },
@@ -117,8 +121,8 @@ document.addEventListener('alpine:init', () => {
     onKey(e) {
       if (e.target instanceof HTMLInputElement) return
       const keys = {
-        ArrowUp: [this.step, 0], ArrowDown: [-this.step, 0],
-        ArrowLeft: [0, -this.step], ArrowRight: [0, this.step],
+        ArrowUp: [-this.step, 0], ArrowDown: [this.step, 0],
+        ArrowLeft: [0, this.step], ArrowRight: [0, -this.step],
       }
       const move = keys[e.key]
       if (!move) return
@@ -126,20 +130,42 @@ document.addEventListener('alpine:init', () => {
       this.nudge(move[0], move[1])
     },
 
+    // Torso target for a gaze target: the neck takes its share up to maxNeck and
+    // the torso absorbs the overflow, so both move on a small turn and the torso
+    // keeps moving on a large one.
+    torsoFor(gaze) {
+      const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v))
+      return gaze - clamp(gaze * (1 - this.torsoShare), this.maxNeck)
+    },
+
     nudge(dpitch, dyaw) {
       if (this.asleep) return this.home()
       const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v))
-      const target = {
+      const turn = clamp(this.pose.yaw + dyaw, this.maxYaw) - this.pose.yaw
+      const est = {
         pitch: clamp(this.pose.pitch + dpitch, this.maxPitch),
-        yaw: clamp(this.pose.yaw + dyaw, this.maxYaw),
+        yaw: this.pose.yaw + turn,
+        torso: this.torsoFor(this.pose.yaw + turn),
       }
-      // One target in flight is enough: a press that lands during a move replaces
+      if (est.pitch === this.pose.pitch && turn === 0) return
+      // One move in flight is enough: a press that lands during a move replaces
       // the queued one instead of queueing up a sequence.
-      if (this.busy) { this.pending = target; return }
-      this.send(target, this.nudgeDuration)
+      const move = { est, path: '/head/moveby', duration: this.nudgeDuration }
+      if (this.busy) { this.pending = move; return }
+      this.send(move)
     },
 
-    recenter() { this.send({ pitch: 0, yaw: 0 }, this.nudgeDuration) },
+    deltaTo(est) {
+      return { pitch: est.pitch - this.pose.pitch, yaw: est.yaw - this.pose.yaw,
+               body_yaw: this.torsoFor(est.yaw) - this.pose.torso }
+    },
+
+    // Recenter is absolute: a delta from a drifted estimate would not reach neutral.
+    recenter() {
+      if (this.busy) return
+      this.send({ est: { pitch: 0, yaw: 0, torso: 0 }, body: { pitch: 0, yaw: 0, body_yaw: 0 },
+                 path: '/head/goto', duration: this.nudgeDuration })
+    },
     home() { this.shortcut('/home') },
     sleep() { this.shortcut('/sleep') },
 
@@ -158,7 +184,7 @@ document.addEventListener('alpine:init', () => {
             this.tone = 'warn'
           } else {
             this.asleep = false
-            this.pose = this.acked = { pitch: 0, yaw: 0 }
+            this.pose = this.acked = { pitch: 0, yaw: 0, torso: 0 }
             this.camLive = true
             this.camBroken = false
             this.camNonce = Date.now()
@@ -172,22 +198,26 @@ document.addEventListener('alpine:init', () => {
       } catch (err) { this.fail(err) } finally { this.busy = false }
     },
 
-    async send(target, duration) {
+    async send({ est, body, path, duration }) {
+      // A queued nudge re-bases on the estimate that held when it fires, so a
+      // refused move does not leave the queued delta pointing past the head.
+      body ??= this.deltaTo(est)
       this.busy = true
-      this.pose = target
+      this.pose = est
       try {
-        const res = await this.post('/head/goto', { ...target, duration })
+        const res = await this.post(path, { ...body, duration })
         const data = await this.read(res)
         // 504 means the head was still travelling at the deadline, so it did go
-        // where it was told; only a refusal leaves the pose wrong.
+        // where it was told; only a refusal leaves the estimate wrong.
         if (res.ok || res.status === 504) {
           this.asleep = false
-          this.acked = target
+          // The server owns the pose: adopt what it actually commanded.
+          this.pose = this.acked = data.pose
           this.status = this.report(data, 'moving')
           this.tone = res.ok ? (data.settled ? 'ok' : 'warn') : 'warn'
         } else {
           this.pose = this.acked
-          this.status = data.error || `/head/goto -> ${res.status}`
+          this.status = data.error || `${path} -> ${res.status}`
           this.tone = 'bad'
         }
       } catch (err) { this.fail(err) } finally {
@@ -195,7 +225,7 @@ document.addEventListener('alpine:init', () => {
         if (this.pending) {
           const next = this.pending
           this.pending = null
-          this.send(next, this.nudgeDuration)
+          this.send(next)
         }
       }
     },

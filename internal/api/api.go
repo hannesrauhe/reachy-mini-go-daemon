@@ -39,6 +39,18 @@ type Server struct {
 	cfg    Config
 	// moveMu is held for the full duration of a move, settle polling included.
 	moveMu sync.Mutex
+	// headGoal is the pose the last move was told to reach, the base
+	// /head/moveby shifts. The legs sag, so FK of the measured joints is not that
+	// pose and would tilt each relative move a little more. nil until a move is
+	// commanded and again once torque is off. moveMu.
+	headGoal *headPose
+}
+
+// headPose is a commanded head target: the platform pose plus the torso yaw it was
+// solved with, which a pose matrix carries no separate room for.
+type headPose struct {
+	pose    kin.Mat4
+	bodyYaw float64
 }
 
 func New(r Actuator, cfg Config) *Server {
@@ -61,6 +73,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /antennas/torque", s.handleAntennaTorque)
 	mux.HandleFunc("POST /body", s.handleBody)
 	mux.HandleFunc("POST /head/goto", s.handleHeadGoto)
+	mux.HandleFunc("POST /head/moveby", s.handleHeadMoveBy)
 	mux.HandleFunc("POST /home", s.handleHome)
 	mux.HandleFunc("POST /sleep", s.handleSleep)
 	if s.camera != nil {
@@ -288,6 +301,9 @@ func (s *Server) handleBody(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if s.headGoal != nil {
+		s.headGoal.bodyYaw = body.Rad
+	}
 	writeJSON(w, map[string]any{
 		"present_ticks": now,
 		"present_rad":   robot.TicksToRad(now),
@@ -444,7 +460,8 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	nudges, residual, teff, moved := s.moveTo(w, q, d)
+	goal := &headPose{pose: pose, bodyYaw: q[0]}
+	nudges, residual, teff, moved := s.moveTo(w, q, goal, d)
 	if !moved {
 		return
 	}
@@ -455,7 +472,81 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, headReport(q, present, after, nudges, residual, teff))
+	writeJSON(w, headReport(q, present, after, nudges, residual, teff, goal))
+}
+
+// handleHeadMoveBy shifts the head by a pose delta, so a client never has to track
+// the absolute pose. The base is the last commanded pose rather than a fresh FK of
+// the encoders: the legs sag asymmetrically, and re-measuring it each press tilts
+// every target a little more than the last. With nothing commanded yet it falls back
+// to FK of the measured joints, which advances the shared kin seed, hence moveMu.
+func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
+	if s.robot == nil {
+		http.Error(w, "no robot", http.StatusConflict)
+		return
+	}
+	var body headRequest
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	d := time.Duration(body.Duration * float64(time.Second))
+	if d > maxDuration {
+		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+		return
+	}
+	if !s.lockMove(w) {
+		return
+	}
+	defer s.moveMu.Unlock()
+
+	present, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	k, err := getKin()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	base := s.headGoal
+	if base == nil {
+		base = &headPose{pose: k.PresentPose(present), bodyYaw: present[0]}
+	}
+	roll, pitch, yaw := kin.EulerXYZ(base.pose)
+	target := kin.PoseXYZRPY(base.pose[3]+body.X, base.pose[7]+body.Y, base.pose[11]+body.Z,
+		roll+body.Roll, pitch+body.Pitch, yaw+body.Yaw)
+
+	bodyYaw := base.bodyYaw
+	if body.BodyYaw != nil {
+		bodyYaw += *body.BodyYaw
+	}
+	q, err := k.IKSafe(target, bodyYaw, maxRelYaw, maxBodyYaw)
+	if errors.Is(err, kin.ErrUnreachable) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if worst, bad := maxLegDelta(present, q); bad {
+		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f); command a smaller delta", worst, maxHeadStep), http.StatusConflict)
+		return
+	}
+
+	goal := &headPose{pose: target, bodyYaw: q[0]}
+	nudges, residual, teff, moved := s.moveTo(w, q, goal, d)
+	if !moved {
+		return
+	}
+	after, err := s.robot.HeadPresent()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, headReport(q, present, after, nudges, residual, teff, goal))
 }
 
 // moveTo glides the head to q over dur and waits for it to come to rest, writing
@@ -464,25 +555,36 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 // is the clock, so dur is the effective duration; the profile velocity is pinned
 // high so the legs track the ramp rather than lag it. A head sagging a few ticks
 // under gravity is at rest, and the caller decides whether that is close enough.
-func (s *Server) moveTo(w http.ResponseWriter, q [7]float64, dur time.Duration) ([]robot.Nudge, int32, time.Duration, bool) {
+// goal is the pose q was solved for, remembered as the base of the next relative
+// move; nil for a goal that is not an IK solution.
+func (s *Server) moveTo(w http.ResponseWriter, q [7]float64, goal *headPose, dur time.Duration) ([]robot.Nudge, int32, time.Duration, bool) {
 	if dur <= 0 {
 		dur = s.cfg.DefaultDuration
 	}
 	nudges, err := s.robot.HeadMoveInterp(q, s.cfg.VelocityMax, 0, dur, interpStep)
 	if err != nil {
+		s.headGoal = nil
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return nil, 0, dur, false
 	}
+	// The glide is done, so the head is commanded to q whatever the settle wait
+	// reports, and a later relative move must build on q rather than on the pose
+	// before it.
+	s.headGoal = goal
 	residual, atRest, err := s.waitRest(q, s.cfg.settleDeadline())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return nudges, 0, dur, false
 	}
 	if !atRest && residual > settleTol {
-		writeJSONStatus(w, http.StatusGatewayTimeout, map[string]any{
+		rep := map[string]any{
 			"error": "head still moving at deadline", "residual_ticks": residual,
 			"target_joints": q, "nudges": nudges,
-		})
+		}
+		if goal != nil {
+			rep["pose"] = poseReport(goal.pose, q[0])
+		}
+		writeJSONStatus(w, http.StatusGatewayTimeout, rep)
 		return nudges, residual, dur, false
 	}
 	return nudges, residual, dur, true
@@ -513,14 +615,28 @@ func (s *Server) waitRest(q [7]float64, budget time.Duration) (int32, bool, erro
 	}
 }
 
-// headReport is the body of a finished head move.
-func headReport(target, before, after [7]float64, nudges []robot.Nudge, residual int32, dur time.Duration) map[string]any {
-	return map[string]any{
+// headReport is the body of a finished head move. goal is the pose q was solved
+// for, echoed back so a relative client tracks the achieved pose; nil when q is
+// not an IK solution (sleep).
+func headReport(target, before, after [7]float64, nudges []robot.Nudge, residual int32, dur time.Duration, goal *headPose) map[string]any {
+	rep := map[string]any{
 		"target_joints": target, "present_joints": after,
 		"present_before_joints": before, "nudges": nudges,
 		"settled": residual <= settleTol, "residual_ticks": residual,
 		"duration": dur.Seconds(),
 	}
+	if goal != nil {
+		rep["pose"] = poseReport(goal.pose, target[0])
+	}
+	return rep
+}
+
+// poseReport is the achieved pose in request terms. The legs always reach the
+// goal's orientation, so pitch/yaw are the goal's; only the torso can be pulled
+// in by IKSafe, so torso is the commanded joint rather than the requested one.
+func poseReport(pose kin.Mat4, torso float64) map[string]any {
+	_, p, y := kin.EulerXYZ(pose)
+	return map[string]any{"pitch": p, "yaw": y, "torso": torso}
 }
 
 // Predefined poses, matching the official daemon's constants. Sleep is a limp
@@ -597,7 +713,8 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f)", worst, maxHeadStep), http.StatusConflict)
 		return
 	}
-	nudges, residual, teff, moved := s.moveTo(w, home, d)
+	goal := &headPose{pose: kin.Identity()}
+	nudges, residual, teff, moved := s.moveTo(w, home, goal, d)
 	if !moved {
 		return
 	}
@@ -613,7 +730,7 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, headReport(home, before, after, nudges, residual, teff))
+	writeJSON(w, headReport(home, before, after, nudges, residual, teff, goal))
 }
 
 // handleSleep lies the robot down and cuts torque, leaving it limp like a fresh
@@ -653,15 +770,17 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	// Committed: from here the robot ends limp, whatever the moves report.
+	// Committed: from here the robot ends limp, whatever the moves report. A limp
+	// head has no commanded pose for a relative move to build on.
 	defer func() {
+		s.headGoal = nil
 		for _, m := range robot.Motors {
 			_ = s.robot.SetTorque(m.ID, false)
 		}
 	}()
 
 	if home != ([7]float64{}) {
-		if _, _, _, moved := s.moveTo(w, home, d); !moved {
+		if _, _, _, moved := s.moveTo(w, home, &headPose{pose: kin.Identity()}, d); !moved {
 			return
 		}
 		before, err = s.robot.HeadPresent()
@@ -670,7 +789,9 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	nudges, residual, teff, moved := s.moveTo(w, sleepJoints, d)
+	// The sleep pose is copied verbatim rather than solved, so it is not a pose a
+	// relative move can build on.
+	nudges, residual, teff, moved := s.moveTo(w, sleepJoints, nil, d)
 	if !moved {
 		return
 	}
@@ -684,7 +805,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	out := headReport(sleepJoints, before, after, nudges, residual, teff)
+	out := headReport(sleepJoints, before, after, nudges, residual, teff, nil)
 	out["torque_on"] = false
 	if late != "" {
 		out["antenna_warning"] = late + " stopped short of its folded goal"

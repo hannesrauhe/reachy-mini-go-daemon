@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/kin"
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
 )
 
@@ -356,8 +357,8 @@ func TestHeadGotoStillMoving(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &out); err != nil {
 		t.Fatalf("timeout body must be json: %v %s", err, body)
 	}
-	if out["residual_ticks"] == nil || out["target_joints"] == nil {
-		t.Errorf("timeout must report residual and target: %s", body)
+	if out["residual_ticks"] == nil || out["target_joints"] == nil || out["pose"] == nil {
+		t.Errorf("timeout must report residual, target and pose: %s", body)
 	}
 }
 
@@ -418,12 +419,20 @@ func TestHeadGotoHoldBodyYaw(t *testing.T) {
 	}
 	var out struct {
 		TargetJoints []float64 `json:"target_joints"`
+		Pose         struct {
+			Pitch float64 `json:"pitch"`
+			Yaw   float64 `json:"yaw"`
+			Torso float64 `json:"torso"`
+		} `json:"pose"`
 	}
 	if err := json.Unmarshal([]byte(body), &out); err != nil {
 		t.Fatal(err)
 	}
 	if math.Abs(out.TargetJoints[0]-0.3) > 1e-6 {
 		t.Errorf("body yaw should hold at 0.3, got %v", out.TargetJoints[0])
+	}
+	if math.Abs(out.Pose.Torso-0.3) > 1e-6 || math.Abs(out.Pose.Yaw) > 1e-6 {
+		t.Errorf("goto should report the commanded pose: %+v", out.Pose)
 	}
 }
 
@@ -449,6 +458,174 @@ func TestHeadGotoUnreachable(t *testing.T) {
 	code, _ := do(t, srv, "POST", "/head/goto", `{"z":5.0}`)
 	if code != 400 {
 		t.Fatalf("expected 400 for unreachable pose, got %d", code)
+	}
+}
+
+// TestHeadMoveByRoundtrip: a zero delta must command the pose the head is
+// already in, which holds only if FK of the measured joints and IK of the
+// shifted pose agree.
+func TestHeadMoveByRoundtrip(t *testing.T) {
+	neutral := [7]float64{0, 0.626547, -0.626543, 0.62654, -0.626536, 0.626537, -0.626539}
+	f := &fake{headPresent: neutral}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, body := do(t, srv, "POST", "/head/moveby", `{"duration":1}`)
+	if code != 200 {
+		t.Fatalf("moveby zero delta: %d %s", code, body)
+	}
+	var out struct {
+		TargetJoints []float64 `json:"target_joints"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range neutral {
+		if d := math.Abs(out.TargetJoints[i] - want); d > 1e-3 {
+			t.Fatalf("joint %d: zero delta moved it by %.4f rad (%v)", i, d, out.TargetJoints)
+		}
+	}
+}
+
+// TestHeadMoveByStacks: a zero delta must hold the pose the last move was told to
+// reach, not return to the pose the encoders report. The fake never moves, so its
+// reading still says neutral; only a base built on the commanded target passes.
+func TestHeadMoveByStacks(t *testing.T) {
+	f := &fake{headPresent: [7]float64{0, 0.626547, -0.626543, 0.62654, -0.626536, 0.626537, -0.626539}}
+	srv := newTestServer(f)
+	defer srv.Close()
+
+	target := func(body string) [7]float64 {
+		t.Helper()
+		code, out := do(t, srv, "POST", "/head/moveby", body)
+		if code != 200 {
+			t.Fatalf("moveby %s: %d %s", body, code, out)
+		}
+		var parsed struct {
+			TargetJoints []float64 `json:"target_joints"`
+		}
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		var q [7]float64
+		copy(q[:], parsed.TargetJoints)
+		return q
+	}
+
+	tilted := target(`{"pitch":0.1,"duration":0.4}`)
+	held := target(`{"duration":0.4}`)
+	for i := range tilted {
+		if d := math.Abs(tilted[i] - held[i]); d > 1e-3 {
+			t.Fatalf("joint %d: zero delta moved it by %.4f rad (%v vs %v)", i, d, tilted, held)
+		}
+	}
+	// And the tilt itself must have been commanded, not dropped.
+	if math.Abs(tilted[1]-f.headPresent[1]) < 1e-3 {
+		t.Fatalf("pitch nudge left the legs alone: %v", tilted)
+	}
+}
+
+// TestHeadMoveBySharesTurn: a caller can ask for a gaze rotation and give the
+// torso a share of it. The torso joint must move by the body_yaw delta, and the
+// head must still end up facing the full requested yaw, so the neck only covers
+// the remainder.
+func TestHeadMoveBySharesTurn(t *testing.T) {
+	f := &fake{headPresent: [7]float64{0, 0.626547, -0.626543, 0.62654, -0.626536, 0.626537, -0.626539}}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, body := do(t, srv, "POST", "/head/moveby", `{"yaw":0.1,"body_yaw":0.04,"duration":0.4}`)
+	if code != 200 {
+		t.Fatalf("shared turn: %d %s", code, body)
+	}
+	var out struct {
+		TargetJoints []float64 `json:"target_joints"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	var q [7]float64
+	copy(q[:], out.TargetJoints)
+	if d := math.Abs(q[0] - 0.04); d > 1e-6 {
+		t.Fatalf("torso took %.4f of a 0.04 share", q[0])
+	}
+
+	k, err := kin.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, gaze := kin.EulerXYZ(k.PresentPose(q))
+	// PresentPose is iterative Newton FK, so FK of an IK solution is only good to
+	// about a hundredth of a radian. That is far below a step, and the split is
+	// what is under test here.
+	if d := math.Abs(gaze - 0.1); d > 0.02 {
+		t.Fatalf("gaze turned %.4f, want the full 0.1", gaze)
+	}
+	if neck := math.Abs(gaze - q[0]); math.Abs(neck-0.06) > 0.02 {
+		t.Fatalf("neck covers %.4f of the turn, want the 0.06 the torso left", neck)
+	}
+}
+
+// TestHeadMoveByReportsPose: the response carries the pose the server actually
+// commanded, so a relative client can track the real pose instead of its request.
+func TestHeadMoveByReportsPose(t *testing.T) {
+	f := &fake{headPresent: [7]float64{0, 0.626547, -0.626543, 0.62654, -0.626536, 0.626537, -0.626539}}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, body := do(t, srv, "POST", "/head/moveby", `{"pitch":0.1,"yaw":0.2,"body_yaw":0.08,"duration":0.4}`)
+	if code != 200 {
+		t.Fatalf("moveby: %d %s", code, body)
+	}
+	var out struct {
+		Pose struct {
+			Pitch float64 `json:"pitch"`
+			Yaw   float64 `json:"yaw"`
+			Torso float64 `json:"torso"`
+		} `json:"pose"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(out.Pose.Pitch-0.1) > 1e-6 || math.Abs(out.Pose.Yaw-0.2) > 1e-6 {
+		t.Fatalf("reported pose does not echo the request: %+v", out.Pose)
+	}
+	if math.Abs(out.Pose.Torso-0.08) > 1e-6 {
+		t.Fatalf("reported torso does not echo the request: %+v", out.Pose)
+	}
+}
+
+func TestHeadMoveByTilts(t *testing.T) {
+	f := &fake{headPresent: [7]float64{0, 0.626547, -0.626543, 0.62654, -0.626536, 0.626537, -0.626539}}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, body := do(t, srv, "POST", "/head/moveby", `{"pitch":0.1,"duration":0.4}`)
+	if code != 200 {
+		t.Fatalf("moveby pitch: %d %s", code, body)
+	}
+	if len(f.headMoved) != 1 {
+		t.Fatalf("head not moved: %v", f.headMoved)
+	}
+	if f.headInterp != 400*time.Millisecond {
+		t.Fatalf("duration not passed to interp: %v", f.headInterp)
+	}
+}
+
+func TestHeadMoveByNoRobot(t *testing.T) {
+	srv := newTestServer(nil)
+	defer srv.Close()
+	if code, _ := do(t, srv, "POST", "/head/moveby", `{"pitch":0.1}`); code != 409 {
+		t.Fatalf("no robot moveby: %d", code)
+	}
+}
+
+func TestHeadMoveByUnreachable(t *testing.T) {
+	f := &fake{}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, _ := do(t, srv, "POST", "/head/moveby", `{"z":5.0}`)
+	if code != 400 {
+		t.Fatalf("expected 400 for a delta that leaves the workspace, got %d", code)
+	}
+	if len(f.headMoved) != 0 {
+		t.Fatalf("head moved despite unreachable target: %v", f.headMoved)
 	}
 }
 

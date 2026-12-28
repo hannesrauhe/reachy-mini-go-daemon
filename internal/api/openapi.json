@@ -138,6 +138,29 @@
         }
       }
     },
+    "/head/moveby": {
+      "post": {
+        "summary": "Shift the head by a pose delta",
+        "description": "Every field is a delta from the pose the head was last commanded to, so a client never has to track the absolute pose: it says how far to move, not where to be. Absent fields are zero, so a request can tilt pitch alone. The base is the commanded pose rather than a reading of the encoders, because the legs sag asymmetrically under gravity and re-measuring it would tilt each successive move a little more. Home, /head/goto and a daemon restart re-sync the base; /sleep clears it, since a limp head has none. The same leg-swing guard and IK workspace apply to the resulting target, so repeated deltas stop being accepted at the edge of the workspace rather than clamping. Same response as /head/goto.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/HeadDeltaRequest" },
+              "example": { "pitch": 0.1, "duration": 0.4 }
+            }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/HeadMoveResult" },
+          "400": { "description": "Malformed body, duration above cap, or the resulting pose is unreachable" },
+          "409": { "description": "No robot, or the resulting pose is rejected by the leg-swing guard" },
+          "423": { "$ref": "#/components/responses/Busy" },
+          "500": { "$ref": "#/components/responses/MotorError" },
+          "504": { "description": "The head was still travelling at the deadline" }
+        }
+      }
+    },
     "/home": {
       "post": {
         "summary": "Stand the robot at the neutral pose",
@@ -275,7 +298,7 @@
   "components": {
     "responses": {
       "NoRobot": { "description": "Daemon started with -no-robot, no bus open" },
-      "HeadMoveResult": { "description": "Target and measured joint angles [body_yaw, stewart_1..6] in radians", "content": { "application/json": { "schema": { "type": "object", "properties": { "target_joints": { "type": "array", "items": { "type": "number" } }, "present_joints": { "type": "array", "items": { "type": "number" } }, "present_before_joints": { "type": "array", "items": { "type": "number" } }, "settled": { "type": "boolean" }, "residual_ticks": { "type": "integer", "format": "int32" }, "duration": { "type": "number" }, "nudges": { "type": "array", "items": { "type": "object" } } } } } } },
+      "HeadMoveResult": { "description": "Target and measured joint angles [body_yaw, stewart_1..6] in radians", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadMoveResultBody" } } } },
       "Busy": { "description": "Another move is in progress; the daemon does not queue. Body reports the error and the current position of every motor, same shape as GET /motors.", "content": { "application/json": { "schema": { "type": "object", "properties": { "error": { "type": "string" }, "motors": { "type": "array", "items": { "$ref": "#/components/schemas/MotorState" } } } } } } },
       "MotorError": { "description": "Serial bus or motor error" },
       "CameraBusy": { "description": "The device is streaming to another client, or another process holds the camera. Plain text names the device." },
@@ -287,6 +310,19 @@
       "CameraFPS": { "name": "fps", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 240, "default": 10 }, "description": "Frames per second to deliver" }
     },
     "schemas": {
+      "HeadMoveResultBody": {
+        "type": "object",
+        "properties": {
+          "target_joints": { "type": "array", "items": { "type": "number" } },
+          "present_joints": { "type": "array", "items": { "type": "number" } },
+          "present_before_joints": { "type": "array", "items": { "type": "number" } },
+          "settled": { "type": "boolean" },
+          "residual_ticks": { "type": "integer", "format": "int32" },
+          "duration": { "type": "number" },
+          "nudges": { "type": "array", "items": { "type": "object" } },
+          "pose": { "type": "object", "description": "The pose the daemon actually commanded, in the same terms a request uses: pitch and yaw are the head's world orientation, torso is the body yaw. IKSafe's limits may pull the torso in, so this is the authoritative pose a relative client should track. Absent on /sleep, whose limp pose is not an IK solution.", "properties": { "pitch": { "type": "number" }, "yaw": { "type": "number" }, "torso": { "type": "number" } } }
+        }
+      },
       "MotorState": {
         "type": "object",
         "required": ["name", "id", "online", "present_ticks", "present_rad", "goal_ticks", "torque_on"],
@@ -343,6 +379,20 @@
           "yaw": { "type": "number", "default": 0 },
           "body_yaw": { "type": "number", "description": "Body rotation target in radians; omitted means keep the torso at its current yaw. Clamped to mechanical limits." },
           "duration": { "type": "number", "default": 0, "maximum": 10, "description": "Glide time in seconds; the only speed control. Omitted or 0 uses the daemon default. The head always travels by interpolation, so duration is exact; the reply always waits for the head to come to rest and reports the duration used." }
+        }
+      },
+      "HeadDeltaRequest": {
+        "type": "object",
+        "description": "Deltas from the pose the head was last commanded to. Same fields as HeadRequest, interpreted as offsets; body_yaw is an offset from the torso's current yaw.",
+        "properties": {
+          "x": { "type": "number", "default": 0, "description": "Head translation delta, metres" },
+          "y": { "type": "number", "default": 0 },
+          "z": { "type": "number", "default": 0 },
+          "roll": { "type": "number", "default": 0, "description": "radians" },
+          "pitch": { "type": "number", "default": 0 },
+          "yaw": { "type": "number", "default": 0 },
+          "body_yaw": { "type": "number", "description": "Torso rotation delta in radians; omitted means keep the torso where it is. Clamped to mechanical limits." },
+          "duration": { "type": "number", "default": 0, "maximum": 10, "description": "Glide time in seconds, as in HeadRequest." }
         }
       }
     }
