@@ -9,9 +9,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/kin"
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
 )
@@ -32,13 +34,20 @@ type Actuator interface {
 }
 
 type Server struct {
-	robot Actuator
-	cfg   Config
+	robot  Actuator
+	camera *cam.Camera
+	cfg    Config
 	// moveMu is held for the full duration of a move, settle polling included.
 	moveMu sync.Mutex
 }
 
-func New(r Actuator, cfg Config) *Server { return &Server{robot: r, cfg: cfg} }
+func New(r Actuator, cfg Config) *Server {
+	var c *cam.Camera
+	if cfg.Camera.Enabled() {
+		c = cam.New(cfg.Camera)
+	}
+	return &Server{robot: r, camera: c, cfg: cfg}
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -54,7 +63,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /head/goto", s.handleHeadGoto)
 	mux.HandleFunc("POST /home", s.handleHome)
 	mux.HandleFunc("POST /sleep", s.handleSleep)
-	return mux
+	if s.camera != nil {
+		mux.HandleFunc("GET /camera/stream", s.handleCameraStream)
+		mux.HandleFunc("GET /camera/snapshot", s.handleCameraSnapshot)
+	}
+	return cors(mux)
+}
+
+// cors lets a page served from another origin drive the robot. It is open to
+// every origin, so any page loaded in a browser that can reach this daemon can
+// move it.
+func cors(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -67,6 +96,55 @@ func (s *Server) handleScan(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, s.robot.Scan())
+}
+
+// maxCameraFPS bounds the delivery rate a client may ask the camera for.
+const maxCameraFPS = 240
+
+// cameraRequest reads ?width=&height=&fps=, defaulting whatever is absent.
+func cameraRequest(r *http.Request) (cam.Request, error) {
+	q := r.URL.Query()
+	req := cam.Request{Width: cam.DefaultWidth, Height: cam.DefaultHeight, FPS: cam.DefaultFPS}
+	if v := q.Get("width"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n == 0 {
+			return req, fmt.Errorf("bad width %q", v)
+		}
+		req.Width = uint32(n)
+	}
+	if v := q.Get("height"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n == 0 {
+			return req, fmt.Errorf("bad height %q", v)
+		}
+		req.Height = uint32(n)
+	}
+	if v := q.Get("fps"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 || n > maxCameraFPS {
+			return req, fmt.Errorf("bad fps %q, want 1..%d", v, maxCameraFPS)
+		}
+		req.FPS = n
+	}
+	return req, nil
+}
+
+func (s *Server) handleCameraStream(w http.ResponseWriter, r *http.Request) {
+	req, err := cameraRequest(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.camera.Stream(r.Context(), w, req)
+}
+
+func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
+	req, err := cameraRequest(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.camera.Snapshot(r.Context(), w, req)
 }
 
 // Joint groups the API commands as units: antennas swing freely and body yaw is
@@ -94,6 +172,7 @@ type Config struct {
 	DefaultDuration time.Duration
 	SettleTolerance float64
 	SettleAllowance time.Duration
+	Camera          cam.Config
 }
 
 func DefaultConfig() Config {

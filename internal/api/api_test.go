@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
 )
 
@@ -571,5 +572,49 @@ func TestPoseShortcutNoRobot(t *testing.T) {
 	}
 	if code, _ := do(t, srv, "POST", "/sleep", ``); code != 409 {
 		t.Fatalf("sleep without robot: %d", code)
+	}
+}
+
+// A daemon without -camera has no camera surface at all, and one with it answers
+// even without a robot on the bus.
+func TestCameraRoutes(t *testing.T) {
+	srv := newTestServer(&fake{})
+	defer srv.Close()
+	for _, p := range []string{"/camera/stream", "/camera/snapshot"} {
+		if code, _ := do(t, srv, "GET", p, ""); code != 404 {
+			t.Fatalf("%s without -camera: %d", p, code)
+		}
+	}
+
+	camSrv := newTestServerCfg(&fake{}, Config{Camera: cam.Config{Device: "/dev/does-not-exist"}})
+	defer camSrv.Close()
+	code, body := do(t, camSrv, "GET", "/camera/snapshot", "")
+	if code != 409 {
+		t.Fatalf("snapshot with an unusable device: %d %s", code, body)
+	}
+	if code, _ := do(t, camSrv, "GET", "/camera/snapshot?fps=0", ""); code != 400 {
+		t.Fatalf("bad fps: %d", code)
+	}
+	if code, _ := do(t, camSrv, "GET", "/health", ""); code != 200 {
+		t.Fatalf("health with camera configured: %d", code)
+	}
+}
+
+func TestCameraRequestParsing(t *testing.T) {
+	parse := func(raw string) (cam.Request, error) {
+		return cameraRequest(httptest.NewRequest("GET", "http://x/camera/stream"+raw, nil))
+	}
+	got, err := parse("")
+	if err != nil || got != (cam.Request{Width: cam.DefaultWidth, Height: cam.DefaultHeight, FPS: cam.DefaultFPS}) {
+		t.Fatalf("defaults: %+v %v", got, err)
+	}
+	got, err = parse("?width=1280&height=720&fps=30")
+	if err != nil || got != (cam.Request{Width: 1280, Height: 720, FPS: 30}) {
+		t.Fatalf("override: %+v %v", got, err)
+	}
+	for _, bad := range []string{"?width=0", "?width=abc", "?height=-1", "?fps=0", "?fps=9999", "?fps=x"} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
 	}
 }

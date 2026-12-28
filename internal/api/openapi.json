@@ -31,6 +31,47 @@
         }
       }
     },
+    "/camera/stream": {
+      "get": {
+        "summary": "MJPEG stream of the camera",
+        "description": "Opens the camera device for the duration of this request and replaces the response with a multipart/x-mixed-replace stream of JPEG parts, which a browser renders directly in an <img>. The device is exclusive and is released when the client disconnects, so another process (for example the official media server) can own it at any other time. fps is the delivery rate; the device captures at the closest supported rate at or below it, which is what saves USB bandwidth. Only one client at a time. Both camera paths 404 on a daemon started without -camera.",
+        "parameters": [
+          { "$ref": "#/components/parameters/CameraWidth" },
+          { "$ref": "#/components/parameters/CameraHeight" },
+          { "$ref": "#/components/parameters/CameraFPS" }
+        ],
+        "responses": {
+          "200": {
+            "description": "A JPEG part per delivered frame",
+            "content": { "multipart/x-mixed-replace": { "schema": { "type": "string", "format": "binary" } } }
+          },
+          "400": { "$ref": "#/components/responses/CameraMode" },
+          "404": { "description": "Daemon started without -camera" },
+          "409": { "$ref": "#/components/responses/CameraBusy" }
+        }
+      }
+    },
+    "/camera/snapshot": {
+      "get": {
+        "summary": "One camera frame as JPEG",
+        "description": "Opens the device, discards the frames the driver had already buffered and the ones the camera needs to settle its auto-exposure, and returns the newest complete frame. Slower than one frame of /camera/stream by that many frame intervals.",
+        "parameters": [
+          { "$ref": "#/components/parameters/CameraWidth" },
+          { "$ref": "#/components/parameters/CameraHeight" },
+          { "$ref": "#/components/parameters/CameraFPS" }
+        ],
+        "responses": {
+          "200": {
+            "description": "A single JPEG frame",
+            "content": { "image/jpeg": { "schema": { "type": "string", "format": "binary" } } }
+          },
+          "400": { "$ref": "#/components/responses/CameraMode" },
+          "404": { "description": "Daemon started without -camera" },
+          "409": { "$ref": "#/components/responses/CameraBusy" },
+          "504": { "description": "The device produced no frame in time" }
+        }
+      }
+    },
     "/head/goto": {
       "post": {
         "summary": "Move the whole head to an absolute pose",
@@ -236,7 +277,14 @@
       "NoRobot": { "description": "Daemon started with -no-robot, no bus open" },
       "HeadMoveResult": { "description": "Target and measured joint angles [body_yaw, stewart_1..6] in radians", "content": { "application/json": { "schema": { "type": "object", "properties": { "target_joints": { "type": "array", "items": { "type": "number" } }, "present_joints": { "type": "array", "items": { "type": "number" } }, "present_before_joints": { "type": "array", "items": { "type": "number" } }, "settled": { "type": "boolean" }, "residual_ticks": { "type": "integer", "format": "int32" }, "duration": { "type": "number" }, "nudges": { "type": "array", "items": { "type": "object" } } } } } } },
       "Busy": { "description": "Another move is in progress; the daemon does not queue. Body reports the error and the current position of every motor, same shape as GET /motors.", "content": { "application/json": { "schema": { "type": "object", "properties": { "error": { "type": "string" }, "motors": { "type": "array", "items": { "$ref": "#/components/schemas/MotorState" } } } } } } },
-      "MotorError": { "description": "Serial bus or motor error" }
+      "MotorError": { "description": "Serial bus or motor error" },
+      "CameraBusy": { "description": "The device is streaming to another client, or another process holds the camera. Plain text names the device." },
+      "CameraMode": { "description": "Size or rate this camera does not offer. Plain text lists the modes it advertises." }
+    },
+    "parameters": {
+      "CameraWidth": { "name": "width", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1920 }, "description": "Frame width in pixels" },
+      "CameraHeight": { "name": "height", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1080 }, "description": "Frame height in pixels" },
+      "CameraFPS": { "name": "fps", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 240, "default": 10 }, "description": "Frames per second to deliver" }
     },
     "schemas": {
       "MotorState": {

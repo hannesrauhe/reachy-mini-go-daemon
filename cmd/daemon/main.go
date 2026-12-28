@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/api"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
 )
 
@@ -13,6 +14,7 @@ func main() {
 	port := flag.String("port", "8080", "HTTP listen port")
 	serial := flag.String("serial", "/dev/ttyACM0", "motor bus serial port")
 	noRobot := flag.Bool("no-robot", false, "serve without opening the serial port")
+	camera := flag.String("camera", "", "camera device to serve at /camera/*, empty to disable it")
 
 	def := api.DefaultConfig()
 	velocityMin := flag.Uint64("velocity-min", uint64(def.VelocityMin), "slowest profile velocity, motor units")
@@ -28,6 +30,7 @@ func main() {
 		DefaultDuration: *poseDuration,
 		SettleTolerance: *tolerance,
 		SettleAllowance: *settleAllowance,
+		Camera:          cam.Config{Device: *camera},
 	}
 
 	var r *robot.Robot
@@ -47,5 +50,8 @@ func main() {
 	}
 	addr := ":" + *port
 	log.Printf("listening on %s", addr)
+	if *camera == "" {
+		log.Printf("camera off; enable with -camera /dev/video4")
+	}
 	log.Fatal(http.ListenAndServe(addr, api.New(act, cfg).Handler()))
 }
