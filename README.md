@@ -1,6 +1,6 @@
 # reachy-mini-go-daemon
 
-A small Go daemon that drives the head of a [Reachy Mini](https://github.com/huggingface/reachy_mini)
+A small Go daemon that drives the head of a [Reachy Mini](https://pollen-robotics.com/reachy-mini/)
 over its motor bus, without the official Python stack. It talks DXL directly on the serial port and
 exposes a minimal JSON HTTP API to move the neck (pitch/yaw), wake the robot (`/home`) or fold it
 into its rest pose (`/sleep`), plus an MJPEG camera stream and snapshot served straight from a
