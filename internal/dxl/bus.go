@@ -13,7 +13,8 @@ import (
 // Bus is one master on a half-duplex Dynamixel bus. It is not safe for
 // concurrent use; callers hold a lock.
 type Bus struct {
-	port serial.Port
+	port        serial.Port
+	readTimeout time.Duration
 }
 
 // Open opens the serial port at baud (the Reachy Mini bus runs at 1_000_000).
@@ -22,17 +23,18 @@ func Open(path string, baud int) (*Bus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dxl: open %s: %w", path, err)
 	}
-	if err := p.SetReadTimeout(100 * time.Millisecond); err != nil {
+	const readTimeout = 100 * time.Millisecond
+	if err := p.SetReadTimeout(readTimeout); err != nil {
 		p.Close()
 		return nil, err
 	}
-	return &Bus{port: p}, nil
+	return &Bus{port: p, readTimeout: readTimeout}, nil
 }
 
 func (b *Bus) Close() error { return b.port.Close() }
 
 // ErrNoResponse means the motor did not answer within the read timeout.
-var ErrNoResponse = errors.New("dxl: no response")
+var ErrNoResponse = errors.New("dxl: no motor answered; check the robot is powered on, or restart the daemon after a USB reconnect")
 
 func (b *Bus) request(pkt []byte) (id, errByte byte, params []byte, err error) {
 	if err = b.port.ResetInputBuffer(); err != nil {
@@ -52,12 +54,18 @@ func (b *Bus) request(pkt []byte) (id, errByte byte, params []byte, err error) {
 	return parseStatus(append(hdr, rest...))
 }
 
+// Port.Read returns (0, nil) when its timeout expires, so the loop needs its
+// own deadline: bail out once readTimeout passes without a single new byte.
 func (b *Bus) readFull(dst []byte) error {
+	deadline := time.Now().Add(b.readTimeout)
 	got := 0
 	for got < len(dst) {
 		n, err := b.port.Read(dst[got:])
 		got += n
-		if err != nil {
+		if n > 0 {
+			deadline = time.Now().Add(b.readTimeout)
+		}
+		if err != nil || time.Now().After(deadline) {
 			if got == 0 {
 				return ErrNoResponse
 			}
