@@ -55,10 +55,22 @@ func TicksToRad(ticks int32) float64 {
 	return 2*math.Pi*float64(ticks)/TicksPerRev - math.Pi
 }
 
+// regBus is the register access Robot needs; *dxl.Bus implements it.
+type regBus interface {
+	Close() error
+	Ping(id byte) error
+	Read(id byte, reg, n uint16) ([]byte, error)
+	Write(id byte, reg uint16, data []byte) error
+	ReadU8(id byte, reg uint16) (byte, error)
+	ReadI32(id byte, reg uint16) (int32, error)
+	WriteU8(id byte, reg uint16, v byte) error
+	WriteU32(id byte, reg uint16, v uint32) error
+}
+
 // Robot owns the serial bus; all methods are safe for concurrent use.
 type Robot struct {
 	mu  sync.Mutex
-	bus *dxl.Bus
+	bus regBus
 }
 
 func Open(path string) (*Robot, error) {
@@ -68,6 +80,8 @@ func Open(path string) (*Robot, error) {
 	}
 	return &Robot{bus: bus}, nil
 }
+
+func openBus(b regBus) *Robot { return &Robot{bus: b} }
 
 func (r *Robot) Close() error { return r.bus.Close() }
 
@@ -139,7 +153,8 @@ func (r *Robot) Moving(id byte) (bool, error) {
 	return v != 0, err
 }
 
-// GotoTicks writes a goal position; torque must already be enabled.
+// GotoTicks writes a goal position as the firmware sees it; torque must already
+// be enabled. Use MoveRad to command an angle.
 func (r *Robot) GotoTicks(id byte, ticks int32) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -155,6 +170,8 @@ func (r *Robot) GoalTicks(id byte) (int32, error) {
 
 // MoveRad moves one motor to an absolute angle, first syncing goal to present
 // so enabling torque cannot make it jump. Velocity/acceleration are profile caps.
+// A limp motor can be pushed outside the firmware range; sync and goal are
+// clamped into it, the measurement never is.
 func (r *Robot) MoveRad(id byte, rad float64, velocity, acceleration uint32) error {
 	if err := r.SetProfile(id, velocity, acceleration); err != nil {
 		return err
@@ -163,13 +180,17 @@ func (r *Robot) MoveRad(id byte, rad float64, velocity, acceleration uint32) err
 	if err != nil {
 		return err
 	}
-	if err := r.GotoTicks(id, present); err != nil {
+	min, max, err := r.PositionLimits(id)
+	if err != nil {
+		return err
+	}
+	if err := r.GotoTicks(id, clampTicks(present, min, max)); err != nil {
 		return err
 	}
 	if err := r.SetTorque(id, true); err != nil {
 		return err
 	}
-	return r.GotoTicks(id, RadToTicks(rad))
+	return r.GotoTicks(id, clampTicks(RadToTicks(rad), min, max))
 }
 
 // State is one motor's report for the REST API.

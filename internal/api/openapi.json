@@ -31,6 +31,24 @@
         }
       }
     },
+    "/watch": {
+      "get": {
+        "summary": "Server-sent events for motor movement",
+        "description": "A text/event-stream of two event types. 'command' is emitted when the daemon moves motors, carrying the goals it wrote. 'state' lists the motors the daemon is currently reading, sent once on subscribe and then whenever one has moved more than a few ticks since the last event. A motor the daemon is driving is absent from a state event rather than reported stale: its truth is the command that moved it. Both events carry 't', the server clock in unix seconds at the moment the reading was taken or the command issued, which is what distinguishes a quiet bus from a dropped sample. The daemon reads the bus only for motors it is not driving, and only while at least one client is connected: with no client and a powered robot there is no bus traffic from this endpoint at all. A client that cannot keep up has samples dropped rather than slowing the bus. Lines beginning with ':' are heartbeats. EventSource reconnects on its own; the event on subscribe reads every motor once.",
+        "responses": {
+          "200": {
+            "description": "One SSE event per change",
+            "content": {
+              "text/event-stream": {
+                "schema": { "type": "string" },
+                "example": "event: command\ndata: {\"t\":1766940001.456,\"kind\":\"antennas\",\"targets\":{\"18\":0.5},\"duration\":2}\n\nevent: state\ndata: {\"t\":1766940002.789,\"motors\":[{\"name\":\"right_antenna\",\"id\":17,\"online\":true,\"moving\":false,\"goal_ticks\":1934,\"present_ticks\":1940,\"present_rad\":-0.179,\"current_ma\":0,\"velocity\":0,\"voltage_v\":11.8,\"temperature_c\":41}]}\n\n:\n\n"
+              }
+            }
+          },
+          "409": { "$ref": "#/components/responses/NoRobot" }
+        }
+      }
+    },
     "/camera/stream": {
       "get": {
         "summary": "MJPEG stream of the camera",
@@ -261,7 +279,7 @@
           }
         },
         "responses": {
-          "200": { "description": "ok" },
+          "200": { "description": "Where both antennas ended up, including one left where it was", "content": { "application/json": { "schema": { "type": "object", "properties": { "pose": { "type": "object", "required": ["left", "right"], "properties": { "left": { "type": "number" }, "right": { "type": "number" } } } } } } } },
           "400": { "description": "Malformed body or no antenna given" },
           "409": { "$ref": "#/components/responses/NoRobot" },
           "423": { "$ref": "#/components/responses/Busy" },

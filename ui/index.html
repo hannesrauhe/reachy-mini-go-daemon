@@ -22,11 +22,22 @@
   button:disabled { opacity: .4; cursor: default }
   input { background: #1b1e23; color: inherit; border: 1px solid #3d434c; border-radius: 6px;
           padding: .4rem .5rem; font: inherit; width: 15rem }
-  .pad { display: grid; grid-template-columns: repeat(3, 3.5rem);
-         grid-template-rows: repeat(3, 2.6rem); gap: .3rem; margin-top: .75rem }
+  .controls { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap;
+              margin-top: .75rem }
+  .pad { display: grid; grid-template-columns: repeat(5, 3.5rem);
+         grid-template-rows: repeat(3, 2.6rem); gap: .3rem }
   .pad button { padding: 0; font-size: 1.1rem }
-  .pad .up { grid-area: 1/2 } .pad .left { grid-area: 2/1 }
-  .pad .centre { grid-area: 2/2 } .pad .right { grid-area: 2/3 } .pad .down { grid-area: 3/2 }
+  .pad .ffleft { grid-area: 2/1 } .pad .ffright { grid-area: 2/5 }
+  .pad .up { grid-area: 1/3 } .pad .left { grid-area: 2/2 }
+  .pad .centre { grid-area: 2/3 } .pad .right { grid-area: 2/4 } .pad .down { grid-area: 3/3 }
+  .ants { display: flex; flex-direction: column; gap: .5rem; align-items: flex-start }
+  .ants .cap { color: #6b7178; font-size: 12px }
+  .ants .row { margin-top: 0 }
+  .knobs { display: flex; gap: .75rem }
+  .knobwrap { text-align: center }
+  .knob { width: 84px; height: 84px; cursor: ns-resize; touch-action: none }
+  .knob .face { fill: #1b1e23; stroke: #3d434c; stroke-width: 2 }
+  .knob .ptr { stroke: #7fd18a; stroke-width: 6; stroke-linecap: round }
   .status { margin-top: .75rem; min-height: 1.4em; color: #9aa0a6 }
   .status.ok { color: #7fd18a } .status.warn { color: #e8b96a } .status.bad { color: #e57373 }
   .hint { color: #6b7178; font-size: 12px }
@@ -60,11 +71,49 @@
   </div>
 
   <!-- The robot's axes run opposite to the pad: looking up is negative pitch, left is positive yaw. -->
-  <div class="pad">
-    <button class="up"    @click="nudge(-step, 0)"     :disabled="busy" title="pitch up">&#9650;</button>
-    <button class="left"  @click="nudge(0, step)"      :disabled="busy" title="yaw left">&#9664;</button>
-    <button class="right" @click="nudge(0, -step)"     :disabled="busy" title="yaw right">&#9654;</button>
-    <button class="down"  @click="nudge(step, 0)"      :disabled="busy" title="pitch down">&#9660;</button>
+  <div class="controls">
+    <div class="pad">
+      <button class="up"       @click="nudge(-step, 0)"     :disabled="busy" title="pitch up">&#9650;</button>
+      <button class="left"     @click="nudge(0, step)"      :disabled="busy" title="yaw left">&#9664;</button>
+      <button class="right"    @click="nudge(0, -step)"     :disabled="busy" title="yaw right">&#9654;</button>
+      <button class="down"     @click="nudge(step, 0)"      :disabled="busy" title="pitch down">&#9660;</button>
+      <button class="ffleft"   @click="nudge(0, fullTurn, turnDuration)"  :disabled="busy" title="all the way left">&#9664;&#9664;</button>
+      <button class="ffright"  @click="nudge(0, -fullTurn, turnDuration)" :disabled="busy" title="all the way right">&#9654;&#9654;</button>
+    </div>
+
+    <div class="ants">
+      <span class="cap">antennas — drag a dial or scroll over it<span x-show="!watchLive"> · no stream</span></span>
+      <div class="knobs">
+        <div class="knobwrap">
+          <svg class="knob" viewBox="-50 -50 100 100" title="left antenna"
+               @pointerdown="grabKnob('left', $event)" @pointermove="dragKnob($event)"
+               @pointerup="releaseKnob()" @pointercancel="releaseKnob()"
+               @wheel.prevent="turnKnob('left', $event.deltaY)">
+            <circle class="face" r="42"></circle>
+            <line class="ptr" x1="0" y1="0" x2="0" y2="-30"
+                  :transform="`rotate(${knobDeg('left')})`"></line>
+          </svg>
+          <div class="cap" x-text="knobNote('left')"></div>
+        </div>
+        <div class="knobwrap">
+          <svg class="knob" viewBox="-50 -50 100 100" title="right antenna"
+               @pointerdown="grabKnob('right', $event)" @pointermove="dragKnob($event)"
+               @pointerup="releaseKnob()" @pointercancel="releaseKnob()"
+               @wheel.prevent="turnKnob('right', $event.deltaY)">
+            <circle class="face" r="42"></circle>
+            <line class="ptr" x1="0" y1="0" x2="0" y2="-30"
+                  :transform="`rotate(${knobDeg('right')})`"></line>
+          </svg>
+          <div class="cap" x-text="knobNote('right')"></div>
+        </div>
+      </div>
+      <div class="row">
+        <button @click="antennas(antPoses.up)"     :disabled="busy" title="raised, as after Home">up</button>
+        <button @click="antennas(antPoses.waggle)" :disabled="busy" title="both tilted the same way">waggle</button>
+        <button @click="antennas(antPoses.droop)"  :disabled="busy" title="folded down, as after Sleep">droop</button>
+        <button @click="antennaTorque()"           :disabled="busy" title="let them be moved by hand">limp</button>
+      </div>
+    </div>
   </div>
 
   <p class="status" :class="tone" x-text="status"></p>
@@ -86,6 +135,25 @@ document.addEventListener('alpine:init', () => {
     // the server's own limit rather than stopping here.
     maxYaw: 3.1, maxNeck: 0.7, torsoShare: 0.4,
     nudgeDuration: 0.15,
+    // More than a full turn, so the press always reaches the limit the server allows.
+    fullTurn: 10, turnDuration: 5,
+
+    // The antennas are mounted mirrored: one physical direction is + on one and - on the other.
+    antPoses: {
+      up:     { right: -0.1745, left:  0.1745 },
+      waggle: { right:  0.6,    left: -0.6    },
+      droop:  { right: -3.05,   left:  3.05   },
+    },
+    antDuration: 1,
+    antennaPose: { left: null, right: null },
+    // +rad leans either antenna to the robot's left, so one sign serves both dials.
+    antSign: -1,
+    antKnob: { left: 0, right: 0 },
+    antAck: { left: 0, right: 0 },
+    antDrag: null,
+    antTimer: null,
+    watch: null,
+    watchLive: false,
 
     pose: { pitch: 0, yaw: 0, torso: 0 },
     acked: { pitch: 0, yaw: 0, torso: 0 },
@@ -99,7 +167,10 @@ document.addEventListener('alpine:init', () => {
     camBroken: false,
     camNonce: Date.now(),
 
-    init() { window.addEventListener('keydown', (e) => this.onKey(e)) },
+    init() {
+      window.addEventListener('keydown', (e) => this.onKey(e))
+      this.openWatch()
+    },
 
     get camSrc() {
       return `${this.base}/camera/stream?fps=15&t=${this.camNonce}`
@@ -114,8 +185,56 @@ document.addEventListener('alpine:init', () => {
       return this.asleep ? 'asleep — Home first, or any arrow wakes it'
                          : `pitch ${d(this.pose.pitch)}°, head ${d(this.pose.yaw)}°, torso ${d(this.pose.torso)}°`
     },
+    knobDeg(side) { return this.antKnob[side] },
+    knobNote(side) { return `${Math.round(this.antKnob[side])}°` },
 
-    save() { localStorage.setItem('reachyBase', this.base); this.reloadCam() },
+    // Adopt where the robot actually is, leaving a dial the user is holding alone.
+    syncKnobs() {
+      for (const side of ['left', 'right']) {
+        const rad = this.antennaPose[side]
+        if (rad === null || this.antDrag?.side === side) continue
+        this.antKnob[side] = this.antAck[side] = this.antSign * rad * 180 / Math.PI
+      }
+    },
+
+    setKnob(side, deg) {
+      this.antKnob[side] = Math.max(-180, Math.min(180, deg))
+    },
+
+    grabKnob(side, e) {
+      if (this.busy) return
+      e.currentTarget.setPointerCapture(e.pointerId)
+      this.antDrag = { side, y: e.clientY, deg: this.antKnob[side] }
+    },
+
+    dragKnob(e) {
+      if (!this.antDrag) return
+      const d = this.antDrag
+      this.setKnob(d.side, d.deg + d.y - e.clientY)
+    },
+
+    releaseKnob() {
+      if (!this.antDrag) return
+      const side = this.antDrag.side
+      this.antDrag = null
+      this.commitKnob(side)
+    },
+
+    turnKnob(side, delta) {
+      if (this.busy || this.antDrag) return
+      this.setKnob(side, this.antKnob[side] - delta * 0.2)
+      clearTimeout(this.antTimer)
+      this.antTimer = setTimeout(() => this.commitKnob(side), 300)
+    },
+
+    // One dial moved means one antenna commanded; the other is held by the daemon.
+    async commitKnob(side) {
+      const deg = this.antKnob[side]
+      if (Math.abs(deg - this.antAck[side]) < 0.6) return
+      await this.antennas({ [side]: deg * Math.PI / 180 * this.antSign })
+    },
+
+    save() { localStorage.setItem('reachyBase', this.base); this.reloadCam(); this.openWatch() },
     reloadCam() { this.camNonce = Date.now() },
 
     onKey(e) {
@@ -138,7 +257,7 @@ document.addEventListener('alpine:init', () => {
       return gaze - clamp(gaze * (1 - this.torsoShare), this.maxNeck)
     },
 
-    nudge(dpitch, dyaw) {
+    nudge(dpitch, dyaw, dur = this.nudgeDuration) {
       if (this.asleep) return this.home()
       const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v))
       const turn = clamp(this.pose.yaw + dyaw, this.maxYaw) - this.pose.yaw
@@ -150,7 +269,7 @@ document.addEventListener('alpine:init', () => {
       if (est.pitch === this.pose.pitch && turn === 0) return
       // One move in flight is enough: a press that lands during a move replaces
       // the queued one instead of queueing up a sequence.
-      const move = { est, path: '/head/moveby', duration: this.nudgeDuration }
+      const move = { est, path: '/head/moveby', duration: dur }
       if (this.busy) { this.pending = move; return }
       this.send(move)
     },
@@ -169,6 +288,72 @@ document.addEventListener('alpine:init', () => {
     home() { this.shortcut('/home') },
     sleep() { this.shortcut('/sleep') },
 
+    // /watch is the daemon's only read. A state event lists only the motors it
+    // measured, so an antenna the daemon is driving is simply absent and stays
+    // where its move acked it, while a limp one follows the hand that pushes it.
+    openWatch() {
+      this.watch?.close()
+      this.watchLive = false
+      this.watch = new EventSource(this.base + '/watch')
+      this.watch.addEventListener('open', () => { this.watchLive = true })
+      this.watch.addEventListener('error', () => { this.watchLive = false })
+      this.watch.addEventListener('state', (e) => this.onState(JSON.parse(e.data)))
+      this.watch.addEventListener('command', (e) => this.onCommand(JSON.parse(e.data)))
+    },
+
+    onState(ev) {
+      let fresh = false
+      for (const [side, id] of [['left', 18], ['right', 17]]) {
+        const m = ev.motors.find((x) => x.id === id)
+        if (m?.online) { this.antennaPose[side] = m.present_rad; fresh = true }
+      }
+      if (fresh) this.syncKnobs()
+    },
+
+    // Home and Sleep park the antennas as part of a move, so they are driven and
+    // absent from state events. The goal is the best account of where they are.
+    onCommand(ev) {
+      let fresh = false
+      for (const [side, id] of [['left', '18'], ['right', '17']]) {
+        if (ev.targets[id] !== undefined) { this.antennaPose[side] = ev.targets[id]; fresh = true }
+      }
+      if (fresh) this.syncKnobs()
+    },
+
+    async antennas(pose) {
+      if (this.busy) return
+      this.busy = true
+      try {
+        const res = await this.post('/antennas', { ...pose, duration: this.antDuration })
+        const data = await this.read(res)
+        if (res.ok) {
+          this.antennaPose = data.pose
+          this.syncKnobs()
+          this.status = 'antennas moved'
+          this.tone = 'ok'
+        } else {
+          this.status = data.error || `/antennas -> ${res.status}`
+          this.tone = 'bad'
+        }
+      } catch (err) { this.fail(err) } finally { this.busy = false }
+    },
+
+    async antennaTorque() {
+      if (this.busy) return
+      this.busy = true
+      try {
+        const res = await this.post('/antennas/torque', { on: false })
+        const data = await this.read(res)
+        if (res.ok) {
+          this.status = 'antenna torque off'
+          this.tone = 'warn'
+        } else {
+          this.status = data.error || `/antennas/torque -> ${res.status}`
+          this.tone = 'bad'
+        }
+      } catch (err) { this.fail(err) } finally { this.busy = false }
+    },
+
     async shortcut(path) {
       if (this.busy) return
       this.busy = true
@@ -185,9 +370,13 @@ document.addEventListener('alpine:init', () => {
           } else {
             this.asleep = false
             this.pose = this.acked = { pitch: 0, yaw: 0, torso: 0 }
-            this.camLive = true
-            this.camBroken = false
-            this.camNonce = Date.now()
+            // Only start the stream if it is not already running: reloading the
+            // src while it is open makes a second request against the single-viewer lock.
+            if (!this.camLive) {
+              this.camLive = true
+              this.camBroken = false
+              this.camNonce = Date.now()
+            }
             this.status = this.report(data, 'home')
             this.tone = data.settled ? 'ok' : 'warn'
           }

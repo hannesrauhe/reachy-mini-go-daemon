@@ -238,6 +238,51 @@ func TestAntennasOneSided(t *testing.T) {
 	}
 }
 
+// TestAntennasReportPose: the reply carries both antennas, so moving one still
+// tells the client where the other is being held.
+func TestAntennasReportPose(t *testing.T) {
+	f := &fake{present: map[byte]int32{leftAntenna: robot.RadToTicks(0.5)}}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, body := do(t, srv, "POST", "/antennas", `{"right":-0.4}`)
+	if code != 200 {
+		t.Fatalf("antennas: %d %s", code, body)
+	}
+	var out struct {
+		Pose struct{ Left, Right float64 } `json:"pose"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("antenna reply must be json: %v %s", err, body)
+	}
+	// Positions round-trip through ticks, so one tick is as close as they can be.
+	tick := 2 * math.Pi / 4096
+	if math.Abs(out.Pose.Right+0.4) > tick {
+		t.Errorf("moved antenna should echo its goal: %+v", out.Pose)
+	}
+	if math.Abs(out.Pose.Left-0.5) > tick {
+		t.Errorf("held antenna should report its position: %+v", out.Pose)
+	}
+}
+
+// A goal within one tick of present cannot move the motor; writing it only
+// enables torque, and the servo hunts there until torque drops.
+func TestAntennasSkipNearGoal(t *testing.T) {
+	goal := robot.RadToTicks(0.4)
+	f := &fake{present: map[byte]int32{
+		leftAntenna:  goal,
+		rightAntenna: robot.RadToTicks(0),
+	}}
+	srv := newTestServer(f)
+	defer srv.Close()
+	code, body := do(t, srv, "POST", "/antennas", `{"left":0.4,"right":0.4}`)
+	if code != 200 {
+		t.Fatalf("antennas: %d %s", code, body)
+	}
+	if len(f.moved) != 1 || f.moved[0].id != rightAntenna {
+		t.Fatalf("near-goal antenna must not be written: %+v", f.moved)
+	}
+}
+
 func TestAntennaTorque(t *testing.T) {
 	f := &fake{}
 	srv := newTestServer(f)

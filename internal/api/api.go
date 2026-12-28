@@ -37,6 +37,7 @@ type Server struct {
 	robot  Actuator
 	camera *cam.Camera
 	cfg    Config
+	watch  *watcher
 	// moveMu is held for the full duration of a move, settle polling included.
 	moveMu sync.Mutex
 	// headGoal is the pose the last move was told to reach, the base
@@ -58,7 +59,8 @@ func New(r Actuator, cfg Config) *Server {
 	if cfg.Camera.Enabled() {
 		c = cam.New(cfg.Camera)
 	}
-	return &Server{robot: r, camera: c, cfg: cfg}
+	p, _ := r.(poller)
+	return &Server{robot: r, camera: c, cfg: cfg, watch: newWatcher(p)}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -69,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 		w.Write(openapiJSON)
 	})
 	mux.HandleFunc("GET /motors", s.handleScan)
+	mux.HandleFunc("GET /watch", s.handleWatch)
 	mux.HandleFunc("POST /antennas", s.handleAntennas)
 	mux.HandleFunc("POST /antennas/torque", s.handleAntennaTorque)
 	mux.HandleFunc("POST /body", s.handleBody)
@@ -245,28 +248,47 @@ type moveRequest struct {
 // The speed is derived from the requested duration and the farthest motor, and
 // the settle wait is scaled to the travel, so a long swing is not mistaken for a
 // stall. It returns the duration the move actually takes.
-func (s *Server) moveSingle(w http.ResponseWriter, cmd map[byte]float64, dur time.Duration) (time.Duration, bool) {
-	var travel float64
+func (s *Server) moveSingle(w http.ResponseWriter, kind string, cmd map[byte]float64, dur time.Duration) (time.Duration, bool) {
+	// A goal within one tick of present is not representable; writing it only
+	// enables torque, and the firmware servo hunts around it until torque drops.
+	type pending struct{ goal, present int32 }
+	moves := map[byte]pending{}
 	for id, rad := range cmd {
 		p, err := s.robot.PresentPosition(id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return 0, false
 		}
-		if d := math.Abs(rad - robot.TicksToRad(p)); d > travel {
+		if goal := robot.RadToTicks(rad); abs32(goal-p) > 1 {
+			moves[id] = pending{goal, p}
+		}
+	}
+	var travel float64
+	for id, m := range moves {
+		if d := math.Abs(cmd[id] - robot.TicksToRad(m.present)); d > travel {
 			travel = d
 		}
 	}
 	vel, teff := s.cfg.planMotion(travel, dur)
-	for id, rad := range cmd {
-		if err := s.robot.MoveRad(id, rad, vel, 0); err != nil {
+	for id := range moves {
+		if err := s.robot.MoveRad(id, cmd[id], vel, 0); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return teff, false
 		}
 	}
+	if len(moves) > 0 {
+		ids := make([]byte, 0, len(moves))
+		goals := make(map[byte]float64, len(moves))
+		for id, m := range moves {
+			ids = append(ids, id)
+			goals[id] = robot.TicksToRad(m.goal)
+		}
+		s.watch.powered(ids...)
+		s.watch.command(kind, goals, teff)
+	}
 	deadline := s.cfg.writeDeadline(teff)
-	for id, rad := range cmd {
-		_, err := s.robot.WaitSettled(id, robot.RadToTicks(rad), settleTol, deadline)
+	for id, m := range moves {
+		_, err := s.robot.WaitSettled(id, m.goal, settleTol, deadline)
 		if errors.Is(err, robot.ErrNotSettled) {
 			http.Error(w, err.Error(), http.StatusGatewayTimeout)
 			return teff, false
@@ -291,8 +313,8 @@ func (s *Server) handleBody(w http.ResponseWriter, req *http.Request) {
 	if !s.lockMove(w) {
 		return
 	}
-	defer s.moveMu.Unlock()
-	teff, ok := s.moveSingle(w, map[byte]float64{bodyID: body.Rad}, time.Duration(body.Duration*float64(time.Second)))
+	defer s.unlockMove()
+	teff, ok := s.moveSingle(w, "body", map[byte]float64{bodyID: body.Rad}, time.Duration(body.Duration*float64(time.Second)))
 	if !ok {
 		return
 	}
@@ -343,12 +365,32 @@ func (s *Server) handleAntennas(w http.ResponseWriter, req *http.Request) {
 	if !s.lockMove(w) {
 		return
 	}
-	defer s.moveMu.Unlock()
+	defer s.unlockMove()
 	// Both goals are written before settling is confirmed, so the pair starts together.
-	if _, ok := s.moveSingle(w, cmd, time.Duration(body.Duration*float64(time.Second))); !ok {
+	dur := time.Duration(body.Duration * float64(time.Second))
+	if _, ok := s.moveSingle(w, "antennas", cmd, dur); !ok {
 		return
 	}
-	fmt.Fprintln(w, "ok")
+	pose, err := s.antennaPose()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"pose": pose})
+}
+
+// antennaPose reports where both antennas are, in the terms a request uses, so a
+// client that moved one of them can still track the pair.
+func (s *Server) antennaPose() (map[string]any, error) {
+	pose := make(map[string]any, 2)
+	for name, id := range map[string]byte{"left": leftAntenna, "right": rightAntenna} {
+		p, err := s.robot.PresentPosition(id)
+		if err != nil {
+			return nil, err
+		}
+		pose[name] = robot.TicksToRad(p)
+	}
+	return pose, nil
 }
 
 func (s *Server) handleAntennaTorque(w http.ResponseWriter, req *http.Request) {
@@ -368,6 +410,11 @@ func (s *Server) handleAntennaTorque(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+	}
+	if body.On {
+		s.watch.powered(rightAntenna, leftAntenna)
+	} else {
+		s.watch.setLimp(rightAntenna, leftAntenna)
 	}
 	fmt.Fprintln(w, "ok")
 }
@@ -426,7 +473,7 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	if !s.lockMove(w) {
 		return
 	}
-	defer s.moveMu.Unlock()
+	defer s.unlockMove()
 
 	present, err := s.robot.HeadPresent()
 	if err != nil {
@@ -461,7 +508,7 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	}
 
 	goal := &headPose{pose: pose, bodyYaw: q[0]}
-	nudges, residual, teff, moved := s.moveTo(w, q, goal, d)
+	nudges, residual, teff, moved := s.moveTo(w, "head/goto", q, goal, d)
 	if !moved {
 		return
 	}
@@ -498,7 +545,7 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 	if !s.lockMove(w) {
 		return
 	}
-	defer s.moveMu.Unlock()
+	defer s.unlockMove()
 
 	present, err := s.robot.HeadPresent()
 	if err != nil {
@@ -537,7 +584,7 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 	}
 
 	goal := &headPose{pose: target, bodyYaw: q[0]}
-	nudges, residual, teff, moved := s.moveTo(w, q, goal, d)
+	nudges, residual, teff, moved := s.moveTo(w, "head/moveby", q, goal, d)
 	if !moved {
 		return
 	}
@@ -557,10 +604,16 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 // under gravity is at rest, and the caller decides whether that is close enough.
 // goal is the pose q was solved for, remembered as the base of the next relative
 // move; nil for a goal that is not an IK solution.
-func (s *Server) moveTo(w http.ResponseWriter, q [7]float64, goal *headPose, dur time.Duration) ([]robot.Nudge, int32, time.Duration, bool) {
+func (s *Server) moveTo(w http.ResponseWriter, kind string, q [7]float64, goal *headPose, dur time.Duration) ([]robot.Nudge, int32, time.Duration, bool) {
 	if dur <= 0 {
 		dur = s.cfg.DefaultDuration
 	}
+	goals := make(map[byte]float64, len(robot.HeadIDs))
+	for i, id := range robot.HeadIDs {
+		goals[id] = q[i]
+	}
+	s.watch.powered(robot.HeadIDs[:]...)
+	s.watch.command(kind, goals, dur)
 	nudges, err := s.robot.HeadMoveInterp(q, s.cfg.VelocityMax, 0, dur, interpStep)
 	if err != nil {
 		s.headGoal = nil
@@ -702,7 +755,7 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 	if !s.lockMove(w) {
 		return
 	}
-	defer s.moveMu.Unlock()
+	defer s.unlockMove()
 
 	before, err := s.robot.HeadPresent()
 	if err != nil {
@@ -714,11 +767,11 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	goal := &headPose{pose: kin.Identity()}
-	nudges, residual, teff, moved := s.moveTo(w, home, goal, d)
+	nudges, residual, teff, moved := s.moveTo(w, "home", home, goal, d)
 	if !moved {
 		return
 	}
-	if late, _, err := s.parkAntennas(homeAntennas, d); err != nil {
+	if late, _, err := s.parkAntennas("home", homeAntennas, d); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	} else if late != "" {
@@ -750,7 +803,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	if !s.lockMove(w) {
 		return
 	}
-	defer s.moveMu.Unlock()
+	defer s.unlockMove()
 
 	before, err := s.robot.HeadPresent()
 	if err != nil {
@@ -777,10 +830,11 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 		for _, m := range robot.Motors {
 			_ = s.robot.SetTorque(m.ID, false)
 		}
+		s.watch.setLimp(allIDs()...)
 	}()
 
 	if home != ([7]float64{}) {
-		if _, _, _, moved := s.moveTo(w, home, &headPose{pose: kin.Identity()}, d); !moved {
+		if _, _, _, moved := s.moveTo(w, "sleep", home, &headPose{pose: kin.Identity()}, d); !moved {
 			return
 		}
 		before, err = s.robot.HeadPresent()
@@ -791,11 +845,11 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	}
 	// The sleep pose is copied verbatim rather than solved, so it is not a pose a
 	// relative move can build on.
-	nudges, residual, teff, moved := s.moveTo(w, sleepJoints, nil, d)
+	nudges, residual, teff, moved := s.moveTo(w, "sleep", sleepJoints, nil, d)
 	if !moved {
 		return
 	}
-	late, _, err := s.parkAntennas(sleepAntennas, d)
+	late, _, err := s.parkAntennas("sleep", sleepAntennas, d)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -817,7 +871,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 // and their travel, then waits for the pair. It returns the name of an antenna
 // that stopped short of goal ("" when both settled), the duration the move takes,
 // and a bus error.
-func (s *Server) parkAntennas(rad [2]float64, dur time.Duration) (string, time.Duration, error) {
+func (s *Server) parkAntennas(kind string, rad [2]float64, dur time.Duration) (string, time.Duration, error) {
 	ids := [2]byte{rightAntenna, leftAntenna}
 	var travel float64
 	for i, id := range ids {
@@ -830,6 +884,9 @@ func (s *Server) parkAntennas(rad [2]float64, dur time.Duration) (string, time.D
 		}
 	}
 	vel, teff := s.cfg.planMotion(travel, dur)
+	goals := map[byte]float64{rightAntenna: rad[0], leftAntenna: rad[1]}
+	s.watch.powered(rightAntenna, leftAntenna)
+	s.watch.command(kind, goals, teff)
 	for i, id := range ids {
 		if err := s.robot.MoveRad(id, rad[i], vel, 0); err != nil {
 			return "", teff, err
@@ -855,6 +912,7 @@ func (s *Server) parkAntennas(rad [2]float64, dur time.Duration) (string, time.D
 // running is refused immediately, with the current positions to act on.
 func (s *Server) lockMove(w http.ResponseWriter) bool {
 	if s.moveMu.TryLock() {
+		s.watch.busy.Add(1)
 		return true
 	}
 	writeJSONStatus(w, http.StatusLocked, map[string]any{
@@ -863,11 +921,24 @@ func (s *Server) lockMove(w http.ResponseWriter) bool {
 	return false
 }
 
+func (s *Server) unlockMove() {
+	s.watch.busy.Add(-1)
+	s.moveMu.Unlock()
+}
+
 func abs32(v int32) int32 {
 	if v < 0 {
 		return -v
 	}
 	return v
+}
+
+func allIDs() []byte {
+	ids := make([]byte, 0, len(robot.Motors))
+	for _, m := range robot.Motors {
+		ids = append(ids, m.ID)
+	}
+	return ids
 }
 
 func writeJSONStatus(w http.ResponseWriter, code int, v any) {
