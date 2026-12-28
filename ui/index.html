@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reachy Mini control</title>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
+<style>
+  :root { color-scheme: dark }
+  body { margin: 0; padding: 1rem; background: #14161a; color: #e6e6e6;
+         font: 14px/1.4 system-ui, sans-serif; display: flex; justify-content: center }
+  main { width: 100%; max-width: 760px }
+  h1 { font-size: 1rem; font-weight: 600; margin: 0 0 .75rem }
+  .frame { position: relative; background: #000; border-radius: 6px; overflow: hidden;
+           aspect-ratio: 16/9; display: flex; align-items: center; justify-content: center }
+  .frame img { width: 100%; height: 100%; object-fit: contain }
+  .frame .note { position: absolute; padding: 0 1rem; text-align: center; color: #9aa0a6 }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin-top: .75rem }
+  button { background: #2b2f36; color: inherit; border: 1px solid #3d434c; border-radius: 6px;
+           padding: .5rem .9rem; font: inherit; cursor: pointer }
+  button:hover:not(:disabled) { background: #383d46 }
+  button:disabled { opacity: .4; cursor: default }
+  input { background: #1b1e23; color: inherit; border: 1px solid #3d434c; border-radius: 6px;
+          padding: .4rem .5rem; font: inherit; width: 15rem }
+  .pad { display: grid; grid-template-columns: repeat(3, 3.5rem);
+         grid-template-rows: repeat(3, 2.6rem); gap: .3rem; margin-top: .75rem }
+  .pad button { padding: 0; font-size: 1.1rem }
+  .pad .up { grid-area: 1/2 } .pad .left { grid-area: 2/1 }
+  .pad .centre { grid-area: 2/2 } .pad .right { grid-area: 2/3 } .pad .down { grid-area: 3/2 }
+  .status { margin-top: .75rem; min-height: 1.4em; color: #9aa0a6 }
+  .status.ok { color: #7fd18a } .status.warn { color: #e8b96a } .status.bad { color: #e57373 }
+  .hint { color: #6b7178; font-size: 12px }
+</style>
+</head>
+<body>
+<main x-data="robot()">
+  <h1>Reachy Mini</h1>
+
+  <div class="frame">
+    <template x-if="camLive">
+      <img :src="camSrc" alt="camera" @error="camBroken = true" @load="camBroken = false">
+    </template>
+    <p class="note" x-show="!camLive || camBroken" x-text="camNote"></p>
+  </div>
+
+  <div class="row">
+    <label>daemon <input list="known" x-model="base" @change="save()"></label>
+    <datalist id="known">
+      <option value="/api"></option>
+      <option value="http://localhost:8080"></option>
+    </datalist>
+    <button @click="reloadCam()" :disabled="!camLive">Reload camera</button>
+  </div>
+
+  <div class="row">
+    <button @click="home()" :disabled="busy">Home</button>
+    <button @click="sleep()" :disabled="busy">Sleep</button>
+    <button class="centre" @click="recenter()" :disabled="busy || asleep">Recenter</button>
+    <span class="hint" x-text="poseNote"></span>
+  </div>
+
+  <div class="pad">
+    <button class="up"    @click="nudge(step, 0)"      :disabled="busy" title="pitch up">&#9650;</button>
+    <button class="left"  @click="nudge(0, -step)"     :disabled="busy" title="yaw left">&#9664;</button>
+    <button class="right" @click="nudge(0, step)"      :disabled="busy" title="yaw right">&#9654;</button>
+    <button class="down"  @click="nudge(-step, 0)"     :disabled="busy" title="pitch down">&#9660;</button>
+  </div>
+
+  <p class="status" :class="tone" x-text="status"></p>
+  <p class="hint">Arrow keys do the same as the pad. The daemon holds the torso still, so
+    only the neck moves.</p>
+</main>
+
+<script>
+document.addEventListener('alpine:init', () => {
+  Alpine.data('robot', () => ({
+    // /api is same-origin through the nginx proxy in the container; the field
+    // is editable for pointing a browser straight at a bare daemon.
+    base: localStorage.getItem('reachyBase') || '/api',
+    step: 0.1,
+    // Chosen so no press can reach a pose the IK guard would refuse: the neck
+    // spans roughly +/-65 deg against the torso, which is held here.
+    maxPitch: 0.35, maxYaw: 1.0,
+    nudgeDuration: 0.4,
+
+    pose: { pitch: 0, yaw: 0 },
+    acked: { pitch: 0, yaw: 0 },
+    pending: null,
+    busy: false,
+    asleep: false,
+    status: 'idle',
+    tone: '',
+
+    camLive: false,
+    camBroken: false,
+    camNonce: Date.now(),
+
+    init() { window.addEventListener('keydown', (e) => this.onKey(e)) },
+
+    get camSrc() {
+      return `${this.base}/camera/stream?fps=15&t=${this.camNonce}`
+    },
+    get camNote() {
+      return this.camLive
+        ? 'no picture: is the daemon up with -camera, and is another client holding the device?'
+        : 'press Home to start the camera'
+    },
+    get poseNote() {
+      const d = (r) => Math.round(r * 180 / Math.PI)
+      return this.asleep ? 'asleep — Home first, or any arrow wakes it'
+                         : `pitch ${d(this.pose.pitch)}°, yaw ${d(this.pose.yaw)}°`
+    },
+
+    save() { localStorage.setItem('reachyBase', this.base); this.reloadCam() },
+    reloadCam() { this.camNonce = Date.now() },
+
+    onKey(e) {
+      if (e.target instanceof HTMLInputElement) return
+      const keys = {
+        ArrowUp: [this.step, 0], ArrowDown: [-this.step, 0],
+        ArrowLeft: [0, -this.step], ArrowRight: [0, this.step],
+      }
+      const move = keys[e.key]
+      if (!move) return
+      e.preventDefault()
+      this.nudge(move[0], move[1])
+    },
+
+    nudge(dpitch, dyaw) {
+      if (this.asleep) return this.home()
+      const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v))
+      const target = {
+        pitch: clamp(this.pose.pitch + dpitch, this.maxPitch),
+        yaw: clamp(this.pose.yaw + dyaw, this.maxYaw),
+      }
+      // One target in flight is enough: a press that lands during a move replaces
+      // the queued one instead of queueing up a sequence.
+      if (this.busy) { this.pending = target; return }
+      this.send(target, this.nudgeDuration)
+    },
+
+    recenter() { this.send({ pitch: 0, yaw: 0 }, this.nudgeDuration) },
+    home() { this.shortcut('/home') },
+    sleep() { this.shortcut('/sleep') },
+
+    async shortcut(path) {
+      if (this.busy) return
+      this.busy = true
+      try {
+        const res = await this.post(path, {})
+        const data = await this.read(res)
+        if (res.ok) {
+          if (path === '/sleep') {
+            this.asleep = true
+            this.camLive = false
+            this.camBroken = false
+            this.status = 'asleep, torque off'
+            this.tone = 'warn'
+          } else {
+            this.asleep = false
+            this.pose = this.acked = { pitch: 0, yaw: 0 }
+            this.camLive = true
+            this.camBroken = false
+            this.camNonce = Date.now()
+            this.status = this.report(data, 'home')
+            this.tone = data.settled ? 'ok' : 'warn'
+          }
+        } else {
+          this.status = data.error || `${path} -> ${res.status}`
+          this.tone = 'bad'
+        }
+      } catch (err) { this.fail(err) } finally { this.busy = false }
+    },
+
+    async send(target, duration) {
+      this.busy = true
+      this.pose = target
+      try {
+        const res = await this.post('/head/goto', { ...target, duration })
+        const data = await this.read(res)
+        // 504 means the head was still travelling at the deadline, so it did go
+        // where it was told; only a refusal leaves the pose wrong.
+        if (res.ok || res.status === 504) {
+          this.asleep = false
+          this.acked = target
+          this.status = this.report(data, 'moving')
+          this.tone = res.ok ? (data.settled ? 'ok' : 'warn') : 'warn'
+        } else {
+          this.pose = this.acked
+          this.status = data.error || `/head/goto -> ${res.status}`
+          this.tone = 'bad'
+        }
+      } catch (err) { this.fail(err) } finally {
+        this.busy = false
+        if (this.pending) {
+          const next = this.pending
+          this.pending = null
+          this.send(next, this.nudgeDuration)
+        }
+      }
+    },
+
+    post(path, body) {
+      return fetch(this.base + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    },
+
+    // A plain-text error body is what http.Error writes; only a 200 is JSON.
+    async read(res) {
+      const text = await res.text()
+      try { return JSON.parse(text) } catch { return { error: text.trim() } }
+    },
+
+    report(data, doing) {
+      if (!('settled' in data)) return doing
+      const d = (data.duration ?? 0).toFixed(2)
+      return data.settled ? `${doing}: settled in ${d}s`
+                          : `${doing}: stopped ${data.residual_ticks} ticks short after ${d}s`
+    },
+
+    fail(err) {
+      this.pose = this.acked
+      this.status = `${this.base} unreachable: ${err.message}`
+      this.tone = 'bad'
+    },
+  }))
+})
+</script>
+</body>
+</html>
