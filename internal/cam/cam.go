@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blackjack/webcam"
@@ -26,15 +27,19 @@ func (c Config) Enabled() bool { return c.Device != "" }
 
 // Defaults for a request that names no size or rate.
 const (
-	DefaultWidth  = 1920
-	DefaultHeight = 1080
-	DefaultFPS    = 10
+	DefaultWidth   = 1920
+	DefaultHeight  = 1080
+	DefaultFPS     = 10
+	DefaultQuality = 80 // re-encoding at all means the client wants a smaller file
 
 	boundary        = "frame"
 	frameWait       = 500 * time.Millisecond // re-check the client this often
 	bufCount        = 8                      // the library default of 256 mmaps far more than we drain
 	snapshotFrames  = 15                     // discarded so auto-exposure settles
 	snapshotTimeout = 5 * time.Second
+	// latestFrameWait bounds how long a snapshot waits for a stream to publish
+	// its first frame; a stream that never does has already failed.
+	latestFrameWait = 2 * time.Second
 )
 
 // ErrNoFrame means the device produced nothing within frameWait; polling it is
@@ -48,11 +53,14 @@ type Source interface {
 	Close() error
 }
 
-// Camera serves one exclusive device to one client at a time.
+// Camera serves one exclusive device. A stream owns it and publishes its
+// frames, so a snapshot can answer from those without opening the device.
 type Camera struct {
-	cfg  Config
-	mu   sync.Mutex
-	open func(string, Request) (Source, error)
+	cfg    Config
+	mu     sync.Mutex
+	open   func(string, Request) (Source, error)
+	busy   atomic.Bool
+	latest atomic.Pointer[[]byte]
 }
 
 func New(cfg Config) *Camera { return &Camera{cfg: cfg, open: openDevice} }
@@ -63,6 +71,15 @@ type Request struct {
 	Width  uint32
 	Height uint32
 	FPS    int
+}
+
+// Shot is one snapshot: the capture mode to read a frame from, plus the size
+// and quality to hand it over at. A zero Size means the captured frame as is.
+type Shot struct {
+	Mode    Request
+	Width   uint32
+	Height  uint32
+	Quality int
 }
 
 // ModeError is a size or rate the device does not offer, named alongside the
@@ -78,8 +95,8 @@ func (e *ModeError) Error() string {
 
 // Stream replaces the response with an MJPEG stream until ctx is done.
 func (c *Camera) Stream(ctx context.Context, w http.ResponseWriter, req Request) {
-	src, release := c.take(w, req)
-	if src == nil {
+	src, release, ok := c.acquire(w, req)
+	if !ok {
 		return
 	}
 	defer release()
@@ -101,6 +118,8 @@ func (c *Camera) Stream(ctx context.Context, w http.ResponseWriter, req Request)
 		if ctx.Err() != nil {
 			return
 		}
+		// Every frame is read because the driver's buffers must be drained; only
+		// every nth one is worth the bandwidth, but all of them feed the snapshot.
 		frame, err := src.NextFrame()
 		if err != nil {
 			if !errors.Is(err, ErrNoFrame) {
@@ -108,9 +127,11 @@ func (c *Camera) Stream(ctx context.Context, w http.ResponseWriter, req Request)
 			}
 			continue
 		}
-		// Every frame is read because the driver's buffers must be drained;
-		// only every nth one is worth the bandwidth.
-		if !isJPEG(frame) || (last != time.Time{} && time.Since(last) < every) {
+		if !isJPEG(frame) {
+			continue
+		}
+		c.latest.Store(&frame)
+		if !last.IsZero() && time.Since(last) < every {
 			continue
 		}
 		if err := writePart(w, frame); err != nil {
@@ -121,10 +142,15 @@ func (c *Camera) Stream(ctx context.Context, w http.ResponseWriter, req Request)
 	}
 }
 
-// Snapshot answers one JPEG frame.
-func (c *Camera) Snapshot(ctx context.Context, w http.ResponseWriter, req Request) {
-	src, release := c.take(w, req)
-	if src == nil {
+// Snapshot answers one JPEG frame: the newest one a running stream has
+// published, or a fresh capture when the device is free.
+func (c *Camera) Snapshot(ctx context.Context, w http.ResponseWriter, shot Shot) {
+	if c.busy.Load() {
+		c.serveLatest(ctx, w, shot)
+		return
+	}
+	src, release, ok := c.acquire(w, shot.Mode)
+	if !ok {
 		return
 	}
 	defer release()
@@ -138,6 +164,37 @@ func (c *Camera) Snapshot(ctx context.Context, w http.ResponseWriter, req Reques
 		http.Error(w, "no frame from "+c.cfg.Device, http.StatusGatewayTimeout)
 		return
 	}
+	c.serveFrame(w, frame, shot)
+}
+
+// serveLatest answers the frame a stream last published, waiting briefly for a
+// stream that has only just started to publish one.
+func (c *Camera) serveLatest(ctx context.Context, w http.ResponseWriter, shot Shot) {
+	deadline := time.Now().Add(latestFrameWait)
+	for {
+		if p := c.latest.Load(); p != nil {
+			c.serveFrame(w, *p, shot)
+			return
+		}
+		if !c.busy.Load() || time.Now().After(deadline) || ctx.Err() != nil {
+			http.Error(w, "no frame from "+c.cfg.Device+" yet", http.StatusGatewayTimeout)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// serveFrame hands over a frame at the size and quality the client asked for.
+func (c *Camera) serveFrame(w http.ResponseWriter, frame []byte, shot Shot) {
+	out, err := encodeShot(frame, shot.Width, shot.Height, shot.Quality)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJPEG(w, out)
+}
+
+func writeJPEG(w http.ResponseWriter, frame []byte) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Content-Length", strconv.Itoa(len(frame)))
 	w.Write(frame)
@@ -167,16 +224,16 @@ func lastFrame(ctx context.Context, src Source, n int, timeout time.Duration) ([
 	return frame, nil
 }
 
-// take opens the device for one request, reporting the failure itself. The
+// acquire opens the device for one request, reporting the failure itself. The
 // returned release frees the camera, which is what lets another process have
 // it as soon as this client is gone.
-func (c *Camera) take(w http.ResponseWriter, req Request) (Source, func()) {
+func (c *Camera) acquire(w http.ResponseWriter, req Request) (Source, func(), bool) {
 	if req.FPS <= 0 {
 		req.FPS = DefaultFPS
 	}
 	if !c.mu.TryLock() {
 		http.Error(w, "camera "+c.cfg.Device+" is streaming to another client", http.StatusConflict)
-		return nil, nil
+		return nil, nil, false
 	}
 	src, err := c.open(c.cfg.Device, req)
 	if err != nil {
@@ -187,9 +244,11 @@ func (c *Camera) take(w http.ResponseWriter, req Request) (Source, func()) {
 		} else {
 			http.Error(w, err.Error(), http.StatusConflict)
 		}
-		return nil, nil
+		return nil, nil, false
 	}
-	return src, func() { src.Close(); c.mu.Unlock() }
+	c.latest.Store(nil)
+	c.busy.Store(true)
+	return src, func() { src.Close(); c.latest.Store(nil); c.busy.Store(false); c.mu.Unlock() }, true
 }
 
 func writePart(w io.Writer, frame []byte) error {

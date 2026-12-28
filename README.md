@@ -5,8 +5,11 @@ over its motor bus, without the official Python stack. It talks DXL directly on 
 exposes a minimal JSON HTTP API to move the neck (pitch/yaw), wake the robot (`/home`) or fold it
 into its rest pose (`/sleep`), plus an MJPEG camera stream and snapshot served straight from a
 V4L2 device. The camera device is opened per request and released when the client leaves, so an
-external media server can still hold it while this daemon only moves motors. A dependency-free
-Alpine.js control UI (arrow-key head control plus live camera) is included in `ui/`.
+external media server can still hold it while this daemon only moves motors. One stream at a time;
+while it runs, a snapshot answers from its newest frame instead of being refused. A snapshot can be
+resized and re-encoded with `?width=&height=&quality=`, which is what keeps a frame handed to an LLM
+small. A dependency-free Alpine.js control UI (arrow-key head control plus live camera) is included
+in `ui/`.
 
 ## Running natively
 

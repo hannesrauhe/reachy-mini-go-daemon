@@ -56,11 +56,13 @@ func streamHandler(c *Camera, req Request) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.Stream(r.Context(), w, req) })
 }
 
-func snapshotHandler(c *Camera, req Request) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.Snapshot(r.Context(), w, req) })
+func snapshotHandler(c *Camera, shot Shot) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.Snapshot(r.Context(), w, shot) })
 }
 
 func full() Request { return Request{DefaultWidth, DefaultHeight, DefaultFPS} }
+
+func shot() Shot { return Shot{Mode: full()} }
 
 func TestPickRate(t *testing.T) {
 	// V4L2 advertises a frame interval, so 30 fps is 1/30 s.
@@ -217,6 +219,62 @@ func TestStreamStopsWhenClientLeaves(t *testing.T) {
 	}
 }
 
+func TestSnapshotFromRunningStream(t *testing.T) {
+	// The stream drains the device forever, so a snapshot that opened the device
+	// a second time would either fail or stall on this source.
+	var opens int
+	src := &fakeSource{frames: [][]byte{jpeg(44)}, err: ErrNoFrame}
+	c := &Camera{cfg: Config{Device: "/dev/video9"}, open: func(string, Request) (Source, error) { opens++; return src, nil }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			c.Stream(r.Context(), w, full())
+			return
+		}
+		c.Snapshot(r.Context(), w, shot())
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", srv.URL+"/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	head := make([]byte, 64)
+	if _, err := io.ReadFull(resp.Body, head); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	c.Snapshot(context.Background(), rec, shot())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", rec.Code, rec.Body)
+	}
+	if body := rec.Body.Bytes(); len(body) != 48 || !isJPEG(body) {
+		t.Errorf("served %d bytes, want the stream's frame", len(body))
+	}
+	if opens != 1 {
+		t.Errorf("device opened %d times, want the stream's frames only", opens)
+	}
+}
+
+func TestSnapshotStreamWithoutFrames(t *testing.T) {
+	c := newFake(Config{Device: "/dev/video9"}, &fakeSource{err: ErrNoFrame}, nil)
+	c.busy.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	c.Snapshot(ctx, rec, shot())
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("code %d: %s", rec.Code, rec.Body)
+	}
+}
+
 func TestBusyIsConflict(t *testing.T) {
 	c := newFake(Config{Device: "/dev/video9"}, &fakeSource{}, nil)
 	c.mu.Lock()
@@ -235,7 +293,7 @@ func TestBusyIsConflict(t *testing.T) {
 func TestOpenErrors(t *testing.T) {
 	rec := httptest.NewRecorder()
 	newFake(Config{Device: "/dev/video9"}, nil, &ModeError{Requested: "640x480", Modes: []string{"1920x1080 at 60 fps"}}).
-		Snapshot(context.Background(), rec, Request{640, 480, DefaultFPS})
+		Snapshot(context.Background(), rec, Shot{Mode: Request{640, 480, DefaultFPS}})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("mode error: %d", rec.Code)
 	}
@@ -245,7 +303,7 @@ func TestOpenErrors(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	newFake(Config{Device: "/dev/video9"}, nil, fmt.Errorf("/dev/video9 busy or unusable: device or resource busy")).
-		Snapshot(context.Background(), rec, full())
+		Snapshot(context.Background(), rec, shot())
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("busy: %d", rec.Code)
 	}
@@ -257,7 +315,7 @@ func TestOpenErrors(t *testing.T) {
 func TestSnapshot(t *testing.T) {
 	src := &fakeSource{frames: [][]byte{jpeg(40), jpeg(44)}, err: io.EOF}
 	rec := httptest.NewRecorder()
-	newFake(Config{Device: "/dev/video9"}, src, nil).Snapshot(context.Background(), rec, full())
+	newFake(Config{Device: "/dev/video9"}, src, nil).Snapshot(context.Background(), rec, shot())
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code %d: %s", rec.Code, rec.Body)
@@ -283,7 +341,7 @@ func TestSnapshotNoFrame(t *testing.T) {
 	c := newFake(Config{Device: "/dev/video9"}, src, nil)
 	go func() {
 		rec := httptest.NewRecorder()
-		c.Snapshot(context.Background(), rec, full())
+		c.Snapshot(context.Background(), rec, shot())
 		done <- rec.Code
 	}()
 	select {

@@ -52,7 +52,7 @@
     "/camera/stream": {
       "get": {
         "summary": "MJPEG stream of the camera",
-        "description": "Opens the camera device for the duration of this request and replaces the response with a multipart/x-mixed-replace stream of JPEG parts, which a browser renders directly in an <img>. The device is exclusive and is released when the client disconnects, so another process (for example the official media server) can own it at any other time. fps is the delivery rate; the device captures at the closest supported rate at or below it, which is what saves USB bandwidth. Only one client at a time. Both camera paths 404 on a daemon started without -camera.",
+        "description": "Opens the camera device for the duration of this request and replaces the response with a multipart/x-mixed-replace stream of JPEG parts, which a browser renders directly in an <img>. The device is exclusive and is released when the client disconnects, so another process (for example the official media server) can own it at any other time. fps is the delivery rate; the device captures at the closest supported rate at or below it, which is what saves USB bandwidth. Frames are delivered as the device encodes them, unscaled. Only one stream at a time; while one runs, /camera/snapshot answers from its frames instead of 409. Both camera paths 404 on a daemon started without -camera.",
         "parameters": [
           { "$ref": "#/components/parameters/CameraWidth" },
           { "$ref": "#/components/parameters/CameraHeight" },
@@ -71,11 +71,14 @@
     },
     "/camera/snapshot": {
       "get": {
-        "summary": "One camera frame as JPEG",
-        "description": "Opens the device, discards the frames the driver had already buffered and the ones the camera needs to settle its auto-exposure, and returns the newest complete frame. Slower than one frame of /camera/stream by that many frame intervals.",
+        "summary": "One camera frame as JPEG, optionally resized",
+        "description": "Returns one complete JPEG frame. While a /camera/stream is running this is the newest frame that stream has published, served without touching the device and without waiting. Otherwise the daemon opens the device itself, discards the frames the driver had already buffered and the ones the camera needs to settle its auto-exposure, and returns the newest of those, so it is slower than one frame of /camera/stream by that many frame intervals.\n\nwidth and height resize the image that is served, keeping the frame's aspect ratio: each edge is a maximum, the smaller scale wins, and a frame is never enlarged. They need not be a mode the device offers, so ?width=640 works on a 1920x1080 camera. Asking for neither serves the device's own JPEG bytes without re-encoding; asking for either re-encodes at quality (default 80), which is also how to shrink the file alone. Use capture_width and capture_height to pick the mode the frame is read at, and fps to pick its rate; those apply only to a fresh capture, since a frame taken from a running stream already has the stream's mode.",
         "parameters": [
-          { "$ref": "#/components/parameters/CameraWidth" },
-          { "$ref": "#/components/parameters/CameraHeight" },
+          { "$ref": "#/components/parameters/SnapshotWidth" },
+          { "$ref": "#/components/parameters/SnapshotHeight" },
+          { "$ref": "#/components/parameters/CameraQuality" },
+          { "$ref": "#/components/parameters/CaptureWidth" },
+          { "$ref": "#/components/parameters/CaptureHeight" },
           { "$ref": "#/components/parameters/CameraFPS" }
         ],
         "responses": {
@@ -85,8 +88,8 @@
           },
           "400": { "$ref": "#/components/responses/CameraMode" },
           "404": { "description": "Daemon started without -camera" },
-          "409": { "$ref": "#/components/responses/CameraBusy" },
-          "504": { "description": "The device produced no frame in time" }
+          "409": { "description": "Another process holds the camera device. Plain text names the device." },
+          "504": { "description": "No frame yet: the device produced none in time, or a stream owns it without having published one" }
         }
       }
     },
@@ -323,9 +326,14 @@
       "CameraMode": { "description": "Size or rate this camera does not offer. Plain text lists the modes it advertises." }
     },
     "parameters": {
-      "CameraWidth": { "name": "width", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1920 }, "description": "Frame width in pixels" },
-      "CameraHeight": { "name": "height", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1080 }, "description": "Frame height in pixels" },
-      "CameraFPS": { "name": "fps", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 240, "default": 10 }, "description": "Frames per second to deliver" }
+      "CameraWidth": { "name": "width", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1920 }, "description": "Capture mode width in pixels. Must be a mode the device advertises." },
+      "CameraHeight": { "name": "height", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1080 }, "description": "Capture mode height in pixels. Must be a mode the device advertises." },
+      "CameraFPS": { "name": "fps", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 240, "default": 10 }, "description": "Frames per second to deliver" },
+      "SnapshotWidth": { "name": "width", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Maximum width of the served image. Aspect ratio is kept and the frame is never enlarged. Absent means no scaling." },
+      "SnapshotHeight": { "name": "height", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Maximum height of the served image. Aspect ratio is kept and the frame is never enlarged. Absent means no scaling." },
+      "CameraQuality": { "name": "quality", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 }, "description": "JPEG quality to re-encode at. Used whenever the frame is re-encoded; absent means 80." },
+      "CaptureWidth": { "name": "capture_width", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1920 }, "description": "Capture mode width for a fresh snapshot. Must be a mode the device advertises. Ignored while a stream owns the device." },
+      "CaptureHeight": { "name": "capture_height", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1080 }, "description": "Capture mode height for a fresh snapshot. Must be a mode the device advertises. Ignored while a stream owns the device." }
     },
     "schemas": {
       "HeadMoveResultBody": {

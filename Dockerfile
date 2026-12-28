@@ -11,7 +11,7 @@
 #
 # Then open http://localhost:8080/ . Add -e NO_ROBOT=1 to run without hardware.
 
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

@@ -117,21 +117,23 @@ func (s *Server) handleScan(w http.ResponseWriter, _ *http.Request) {
 // maxCameraFPS bounds the delivery rate a client may ask the camera for.
 const maxCameraFPS = 240
 
-// cameraRequest reads ?width=&height=&fps=, defaulting whatever is absent.
-func cameraRequest(r *http.Request) (cam.Request, error) {
+// cameraRequest reads the capture mode from the query, defaulting whatever is
+// absent. The snapshot names its mode parameters apart because there width and
+// height are the size of the image served, which need not be a mode.
+func cameraRequest(r *http.Request, widthKey, heightKey string) (cam.Request, error) {
 	q := r.URL.Query()
 	req := cam.Request{Width: cam.DefaultWidth, Height: cam.DefaultHeight, FPS: cam.DefaultFPS}
-	if v := q.Get("width"); v != "" {
+	if v := q.Get(widthKey); v != "" {
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil || n == 0 {
-			return req, fmt.Errorf("bad width %q", v)
+			return req, fmt.Errorf("bad %s %q", widthKey, v)
 		}
 		req.Width = uint32(n)
 	}
-	if v := q.Get("height"); v != "" {
+	if v := q.Get(heightKey); v != "" {
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil || n == 0 {
-			return req, fmt.Errorf("bad height %q", v)
+			return req, fmt.Errorf("bad %s %q", heightKey, v)
 		}
 		req.Height = uint32(n)
 	}
@@ -145,8 +147,42 @@ func cameraRequest(r *http.Request) (cam.Request, error) {
 	return req, nil
 }
 
+// shotRequest reads the size and JPEG quality to serve a frame at. Absent ones
+// leave the frame as the device produced it, so a plain snapshot is not
+// re-encoded; a size is fitted to the frame's aspect ratio and never enlarged.
+func shotRequest(r *http.Request) (cam.Shot, error) {
+	mode, err := cameraRequest(r, "capture_width", "capture_height")
+	shot := cam.Shot{Mode: mode}
+	if err != nil {
+		return shot, err
+	}
+	q := r.URL.Query()
+	if v := q.Get("width"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n == 0 {
+			return shot, fmt.Errorf("bad width %q", v)
+		}
+		shot.Width = uint32(n)
+	}
+	if v := q.Get("height"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n == 0 {
+			return shot, fmt.Errorf("bad height %q", v)
+		}
+		shot.Height = uint32(n)
+	}
+	if v := q.Get("quality"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			return shot, fmt.Errorf("bad quality %q, want 1..100", v)
+		}
+		shot.Quality = n
+	}
+	return shot, nil
+}
+
 func (s *Server) handleCameraStream(w http.ResponseWriter, r *http.Request) {
-	req, err := cameraRequest(r)
+	req, err := cameraRequest(r, "width", "height")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -155,12 +191,12 @@ func (s *Server) handleCameraStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
-	req, err := cameraRequest(r)
+	shot, err := shotRequest(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.camera.Snapshot(r.Context(), w, req)
+	s.camera.Snapshot(r.Context(), w, shot)
 }
 
 // Joint groups the API commands as units: antennas swing freely and body yaw is

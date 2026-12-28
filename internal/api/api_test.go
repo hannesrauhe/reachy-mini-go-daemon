@@ -824,7 +824,7 @@ func TestCameraRoutes(t *testing.T) {
 
 func TestCameraRequestParsing(t *testing.T) {
 	parse := func(raw string) (cam.Request, error) {
-		return cameraRequest(httptest.NewRequest("GET", "http://x/camera/stream"+raw, nil))
+		return cameraRequest(httptest.NewRequest("GET", "http://x/camera/stream"+raw, nil), "width", "height")
 	}
 	got, err := parse("")
 	if err != nil || got != (cam.Request{Width: cam.DefaultWidth, Height: cam.DefaultHeight, FPS: cam.DefaultFPS}) {
@@ -835,6 +835,26 @@ func TestCameraRequestParsing(t *testing.T) {
 		t.Fatalf("override: %+v %v", got, err)
 	}
 	for _, bad := range []string{"?width=0", "?width=abc", "?height=-1", "?fps=0", "?fps=9999", "?fps=x"} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}
+
+func TestShotRequestParsing(t *testing.T) {
+	parse := func(raw string) (cam.Shot, error) {
+		return shotRequest(httptest.NewRequest("GET", "http://x/camera/snapshot"+raw, nil))
+	}
+	got, err := parse("")
+	if err != nil || got != (cam.Shot{Mode: cam.Request{Width: cam.DefaultWidth, Height: cam.DefaultHeight, FPS: cam.DefaultFPS}}) {
+		t.Fatalf("defaults: %+v %v", got, err)
+	}
+	got, err = parse("?width=640&height=480&quality=60&capture_width=1280&capture_height=720&fps=30")
+	want := cam.Shot{Mode: cam.Request{Width: 1280, Height: 720, FPS: 30}, Width: 640, Height: 480, Quality: 60}
+	if err != nil || got != want {
+		t.Fatalf("override: %+v %v", got, err)
+	}
+	for _, bad := range []string{"?width=0", "?width=abc", "?height=-1", "?quality=0", "?quality=101", "?quality=x", "?capture_width=0"} {
 		if _, err := parse(bad); err == nil {
 			t.Errorf("%s accepted", bad)
 		}
