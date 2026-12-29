@@ -1,0 +1,16 @@
+html { background: #14161a; color: #cfd3d8 }
+body { font: 14px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 1.5rem auto; padding: 0 1rem }
+h1 { font-size: 1.15rem; font-weight: 600 }
+h2 { font-size: 1rem; margin-top: 2rem; border-bottom: 1px solid #2b2f36; padding-bottom: .2rem }
+a { color: #7fd18a }
+.meta { color: #9aa0a6; font-size: 12px }
+.error { color: #e57373 }
+details { margin: .35rem 0; border: 1px solid #2b2f36; border-radius: 6px; padding: .2rem .5rem }
+details[open] { padding-bottom: .5rem }
+summary { cursor: pointer; color: #9aa0a6 }
+pre { margin: .4rem 0 0; white-space: pre-wrap; word-break: break-word; font-size: 13px }
+.role { color: #7fd18a; font-weight: 600 }
+.call { margin: .4rem 0 0; padding: .3rem .5rem; background: #1b1e23; border-left: 3px solid #6b5327 }
+.shot { display: block; margin: .5rem 0; max-width: 100%; border: 1px solid #2b2f36 }
+figure { margin: .5rem 0 }
+figcaption { color: #6b7178; font-size: 12px }

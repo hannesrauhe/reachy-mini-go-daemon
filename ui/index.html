@@ -20,6 +20,7 @@
            padding: .5rem .9rem; font: inherit; cursor: pointer }
   button:hover:not(:disabled) { background: #383d46 }
   button:disabled { opacity: .4; cursor: default }
+  button.off { color: #9aa0a6; border-style: dashed }
   input { background: #1b1e23; color: inherit; border: 1px solid #3d434c; border-radius: 6px;
           padding: .4rem .5rem; font: inherit; width: 15rem }
   .controls { display: flex; gap: 1.5rem; align-items: flex-start; flex-wrap: wrap;
@@ -41,6 +42,18 @@
   .status { margin-top: .75rem; min-height: 1.4em; color: #9aa0a6 }
   .status.ok { color: #7fd18a } .status.warn { color: #e8b96a } .status.bad { color: #e57373 }
   .hint { color: #6b7178; font-size: 12px }
+  /* What the robot says, not what the last button did. */
+  .speech { margin: .75rem 0 0; min-height: 1.5em; padding: .45rem .7rem; border-radius: 6px;
+            background: #1b1e23; border: 1px solid #2b2f36; color: #cfd3d8 }
+  .speech:empty { display: none }
+  .speech.ok { border-color: #2f5d3a } .speech.warn { border-color: #6b5327 }
+  .speech.bad { border-color: #6b3030 }
+  /* What the model chose to remember, oldest first like the brief it sees. */
+  .memory { margin: .5rem 0 0; font-size: 12px; color: #9aa0a6 }
+  .memory .cap { color: #6b7178 }
+  .memory ul { margin: .2rem 0 0; padding-left: 1.1rem }
+  .memory .meta { color: #6b7178; margin-left: .3em }
+  .memory li { list-style: none; margin-left: -1.1rem }
 </style>
 </head>
 <body>
@@ -54,6 +67,13 @@
     <p class="note" x-show="!camLive || camBroken" x-text="camNote"></p>
   </div>
 
+  <p class="speech" :class="speechTone" x-show="speech" x-text="speech"></p>
+
+  <div class="memory" x-show="agentReachable && memoryUsed">
+    <span class="cap" x-text="`memory ${memoryUsed}/${memory.max}`"></span>
+    <ul><template x-for="(f, i) in memory.slots"><template x-if="f.text"><li><span x-text="`${i + 1}. `"></span><span x-text="f.text"></span><span class="meta" x-text="factMeta(f)"></span></li></template></template></ul>
+  </div>
+
   <div class="row">
     <label>daemon <input list="known" x-model="base" @change="save()"></label>
     <datalist id="known">
@@ -61,6 +81,9 @@
       <option value="http://localhost:8080"></option>
     </datalist>
     <button @click="reloadCam()" :disabled="!camLive">Reload camera</button>
+    <button @click="toggleArmed()" :class="{ off: !armed }" x-show="agentReachable"
+            x-text="armed ? 'agent: on' : 'agent: off'"
+            title="let the model watch and move the robot"></button>
   </div>
 
   <div class="row">
@@ -155,6 +178,16 @@ document.addEventListener('alpine:init', () => {
     watch: null,
     watchLive: false,
 
+    // The agent is a separate process with its own port; the container's nginx
+    // puts it at /agent next to /api. Pointed at a bare daemon there is no
+    // agent to reach, so the toggle stays hidden rather than always erroring.
+    agent: null,
+    agentReachable: false,
+    armed: true,
+    speech: '',
+    speechTone: 'ok',
+    memory: { slots: [], max: 0 },
+
     pose: { pitch: 0, yaw: 0, torso: 0 },
     acked: { pitch: 0, yaw: 0, torso: 0 },
     pending: null,
@@ -170,6 +203,23 @@ document.addEventListener('alpine:init', () => {
     init() {
       window.addEventListener('keydown', (e) => this.onKey(e))
       this.openWatch()
+      this.openAgent()
+      setInterval(() => this.pollMemory(), 5000)
+    },
+
+    async pollMemory() {
+      if (!this.agentReachable) return
+      try {
+        const res = await fetch(this.agentBase + '/memory')
+        if (res.ok) this.memory = await res.json()
+      } catch (err) { /* the next tick will notice if it went away */ }
+    },
+
+    get memoryUsed() { return this.memory.slots.filter((f) => f.text).length },
+
+    get agentBase() {
+      return this.base === '/api' || this.base.startsWith('/')
+        ? '/agent' : this.base.replace(':8080', ':8090')
     },
 
     get camSrc() {
@@ -187,6 +237,14 @@ document.addEventListener('alpine:init', () => {
     },
     knobDeg(side) { return this.antKnob[side] },
     knobNote(side) { return `${Math.round(this.antKnob[side])}°` },
+
+    // When a memory was stored and where the head pointed: the camera rides the
+    // head, so those angles say which way the robot was looking.
+    factMeta(f) {
+      const d = (v) => `${Math.round(v)}°`
+      const t = new Date(f.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      return ` · ${t} · pitch ${d(f.pitch_deg)} yaw ${d(f.yaw_deg)} torso ${d(f.torso_deg)}`
+    },
 
     // Adopt where the robot actually is, leaving a dial the user is holding alone.
     syncKnobs() {
@@ -234,8 +292,48 @@ document.addEventListener('alpine:init', () => {
       await this.antennas({ [side]: deg * Math.PI / 180 * this.antSign })
     },
 
-    save() { localStorage.setItem('reachyBase', this.base); this.reloadCam(); this.openWatch() },
+    save() { localStorage.setItem('reachyBase', this.base); this.reloadCam(); this.openWatch(); this.openAgent() },
     reloadCam() { this.camNonce = Date.now() },
+
+    // The robot's own messages, on a stream independent of Home/Sleep: the agent
+    // has something to say whether or not the camera is running.
+    openAgent() {
+      this.agent?.close()
+      this.agentReachable = false
+      this.memory = { slots: [], max: 0 }
+      const src = new EventSource(this.agentBase + '/notice')
+      this.agent = src
+      src.addEventListener('open', () => { this.agentReachable = true })
+      src.addEventListener('notice', (e) => {
+        const n = JSON.parse(e.data)
+        if (n.text) { this.speech = n.text; this.speechTone = n.tone || 'ok' }
+      })
+      // EventSource retries on its own, so a failure that never opened means
+      // there is no agent here at all. Stop knocking and hide the toggle.
+      src.addEventListener('error', () => {
+        if (!this.agentReachable) { src.close(); this.agent = null }
+      })
+      fetch(this.agentBase + '/last')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((n) => { if (n?.text) { this.speech = n.text; this.speechTone = n.tone || 'ok' } })
+        .catch(() => {})
+      fetch(this.agentBase + '/arm')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((a) => { if (a && typeof a.armed === 'boolean') this.armed = a.armed })
+        .catch(() => {})
+    },
+
+    async toggleArmed() {
+      try {
+        const res = await fetch(this.agentBase + '/arm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ on: !this.armed }),
+        })
+        const data = await res.json()
+        if (res.ok) this.armed = data.armed
+      } catch (err) { this.agentReachable = false }
+    },
 
     onKey(e) {
       if (e.target instanceof HTMLInputElement) return
