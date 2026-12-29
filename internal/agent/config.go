@@ -19,7 +19,8 @@ type Config struct {
 	MinTurnGap   time.Duration
 	IdleAfter    time.Duration
 	ExploreAfter time.Duration
-	MaxToolRun   int
+	TurnBudget   time.Duration
+	MaxToolCalls int
 	MemorySlots  int
 	DiffEvery    time.Duration
 	DiffWarm     time.Duration
@@ -42,7 +43,8 @@ func ConfigFromEnv() (Config, bool) {
 		MinTurnGap:   time.Duration(envInt("AGENT_MIN_TURN_GAP_S", 10)) * time.Second,
 		IdleAfter:    time.Duration(envInt("AGENT_IDLE_AFTER_S", 300)) * time.Second,
 		ExploreAfter: time.Duration(envInt("AGENT_EXPLORE_AFTER_S", 300)) * time.Second,
-		MaxToolRun:   envInt("AGENT_MAX_TOOL_CALLS", 6),
+		TurnBudget:   time.Duration(envInt("AGENT_TURN_BUDGET_S", 60)) * time.Second,
+		MaxToolCalls: envInt("AGENT_MAX_TOOL_CALLS", 24),
 		MemorySlots:  envInt("AGENT_MEMORY_SLOTS", 10),
 		DiffEvery:    time.Duration(envInt("AGENT_VISION_S", 8)) * time.Second,
 		DiffWarm:     time.Duration(envInt("AGENT_VISION_WARM_MS", 250)) * time.Millisecond,

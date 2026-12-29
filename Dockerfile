@@ -24,7 +24,9 @@
 # Also read by the agent: LLM_MODEL (defaults to the endpoint's first model),
 # AGENT_ARMED=0 to start silent, AGENT_DAEMON, AGENT_PORT, TZ (the clock tool's
 # zone), AGENT_EXPLORE_AFTER_S (room sweep, default 300, 0 off),
-# AGENT_MEMORY_SLOTS (default 10), AGENT_IDLE_AFTER_S, AGENT_MAX_TOOL_CALLS.
+# AGENT_MEMORY_SLOTS (default 10), AGENT_IDLE_AFTER_S, AGENT_TURN_BUDGET_S (how long
+# one turn may run before it is asked to wrap up, default 60), AGENT_MAX_TOOL_CALLS
+# (rounds per turn, a runaway guard rather than a limit, default 24).
 #
 # Every model turn is written to AGENT_LOG_DIR (/var/log/agent in the container)
 # as one HTML page plus the frames the model was shown, served at /logs/ :

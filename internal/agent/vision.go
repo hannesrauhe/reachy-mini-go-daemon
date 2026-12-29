@@ -22,10 +22,17 @@ type vision struct {
 	armed  func() bool
 	quiet  func() bool
 
-	mu     sync.Mutex
-	before gray
-	warm   bool
+	mu          sync.Mutex
+	before      gray
+	beforeFrame []byte
+	warm        bool
 }
+
+// Big enough to show the model what changed, small enough to fetch every poll.
+const (
+	diffFrameWidth   = 320
+	diffFrameQuality = 60
+)
 
 func newVision(client *Client, cfg Config, logger *log.Logger, onFire func(Motion), armed, quiet func() bool) *vision {
 	return &vision{client: client, cfg: cfg, log: logger, onFire: onFire, armed: armed, quiet: quiet}
@@ -45,7 +52,7 @@ func (v *vision) Run(ctx context.Context) {
 			continue
 		}
 		start := time.Now()
-		frame, err := v.client.Snapshot(ctx, 160, 40)
+		frame, err := v.client.Snapshot(ctx, diffFrameWidth, diffFrameQuality)
 		if err != nil {
 			v.log.Printf("vision: %v", err)
 			next = time.Now().Add(v.cfg.DiffEvery)
@@ -60,8 +67,8 @@ func (v *vision) Run(ctx context.Context) {
 			continue
 		}
 		v.mu.Lock()
-		before := v.before
-		v.before = now
+		before, beforeFrame := v.before, v.beforeFrame
+		v.before, v.beforeFrame = now, frame
 		v.mu.Unlock()
 
 		if len(before) == 0 {
@@ -70,7 +77,7 @@ func (v *vision) Run(ctx context.Context) {
 		// The agent's own moves sweep the whole image. Keep the baseline current so
 		// the next real change is measured from here, but do not report this one.
 		if d := before.change(now); d > v.cfg.DiffThresh && !(v.quiet != nil && v.quiet()) {
-			v.onFire(Motion{Change: d})
+			v.onFire(Motion{Change: d, Before: beforeFrame, After: frame})
 		}
 
 		next = time.Now().Add(v.cfg.DiffEvery)

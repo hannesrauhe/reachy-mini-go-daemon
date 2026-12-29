@@ -36,6 +36,8 @@ type MotorMove struct {
 
 type Motion struct {
 	Change float64 `json:"change"`
+	Before []byte  `json:"-"` // the pair the change was measured from
+	After  []byte  `json:"-"`
 }
 
 func (t Trigger) String() string {
@@ -44,6 +46,17 @@ func (t Trigger) String() string {
 		return `{"reason":"` + t.Reason + `"}`
 	}
 	return string(buf)
+}
+
+// parts is the trigger as a model message, with the two frames it was measured
+// from when there are any: they are the only record of a change already over.
+func (t Trigger) parts() any {
+	if t.Motion == nil || len(t.Motion.Before) == 0 || len(t.Motion.After) == 0 {
+		return "What just happened: " + t.String()
+	}
+	return []Part{{Type: "text", Text: "What just happened: " + t.String() + ". Your camera saw " +
+		"this: the first picture is before, the second after, both from where you pointed then."},
+		ImagePart(t.Motion.Before), ImagePart(t.Motion.After)}
 }
 
 // Sense turns the daemon's signals into triggers, paced so the shared GPU sees

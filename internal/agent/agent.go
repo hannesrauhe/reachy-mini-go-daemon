@@ -37,6 +37,8 @@ How you move:
 
 How to behave:
 - Your camera turns with your head. If something is off to the side, turn toward it, then look.
+- A motion trigger arrives with the two pictures your camera compared, before and after. They are
+  all you will ever see of a change that has already passed; look gives you a fresh one.
 - Say what you observed and what you are doing about it, in one short line. Under 100 characters.
 - Do not narrate tool calls. Do not explain your reasoning. Do not greet repeatedly.
 - Prefer one interesting observation to three safe ones.
@@ -99,7 +101,7 @@ func (a *Agent) Armed() bool       { return a.armed.Load() }
 func (a *Agent) SetArmed(on bool) {
 	a.armed.Store(on)
 	if on {
-		a.sense.push(Trigger{Reason: "armed", Note: "a person turned you back on"})
+		a.sense.push(Trigger{Reason: "armed", Note: "You were turned on. Check your surroundings, you can turn almost 180° in both directions so you can discover the whole room when turning."})
 		return
 	}
 	a.notices.Set("resting. press the armed button to wake me", "warn")
@@ -200,8 +202,11 @@ func (a *Agent) closeTurn(turnErr error) error {
 	return log.Close(turnErr)
 }
 
-// runTurn runs one model exchange to completion: the trigger, then every tool
-// call until the model stops or the cap is reached.
+// runTurn runs one model exchange to completion: the trigger, then rounds until
+// the model stops asking for tools. Two limits end a turn that will not: the
+// wall-clock budget, and a round cap far above any real turn. Running out of
+// time buys one last round to say something, so a busy turn ends with a line
+// rather than silence.
 func (a *Agent) runTurn(ctx context.Context, trigger Trigger) error {
 	log := OpenTurnLog(a.cfg.LogDir, time.Now(), trigger)
 	a.mu.Lock()
@@ -210,51 +215,73 @@ func (a *Agent) runTurn(ctx context.Context, trigger Trigger) error {
 
 	messages := []Message{
 		{Role: "system", Content: a.brief()},
-		{Role: "user", Content: "What just happened: " + trigger.String()},
+		{Role: "user", Content: trigger.parts()},
 	}
 	defs := a.tools.Defs()
+	deadline := time.Now().Add(a.cfg.TurnBudget)
 
-	for calls := 0; calls < a.cfg.MaxToolRun; calls++ {
-		comp, err := a.llm.Chat(ctx, messages, defs)
-		if err != nil {
+	for rounds := 0; rounds < a.cfg.MaxToolCalls; rounds++ {
+		if rounds > 0 && !time.Now().Before(deadline) {
+			a.log.Printf("turn spent its %v budget in %d rounds", a.cfg.TurnBudget, rounds)
+			messages = append(messages, Message{Role: "user", Content: windDown})
+			_, err := a.round(ctx, &messages, defs)
 			return err
 		}
-		if len(comp.ToolCalls) == 0 {
-			if comp.Content != "" {
-				a.log.Printf("said: %s", comp.Content)
-			}
-			return nil
-		}
-		messages = append(messages, Message{Role: "assistant", Content: comp.Content,
-			ToolCalls: comp.ToolCalls, Reasoning: comp.Reasoning})
-
-		for _, tc := range comp.ToolCalls {
-			args := map[string]any{}
-			if tc.Function.Arguments != "" {
-				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-			}
-			result, err := a.tools.Run(ctx, tc.Function.Name, args)
-			if err != nil {
-				a.log.Printf("tool %s: %v", tc.Function.Name, err)
-				result = Result{Text: fmt.Sprintf(`{"error":%q}`, err.Error())}
-			}
-			a.log.Printf("tool %s(%s) -> %s", tc.Function.Name,
-				clip(tc.Function.Arguments, 120), clip(result.Text, 200))
-			messages = append(messages, Message{Role: "tool", Content: result.Text,
-				ToolCallID: tc.ID})
-			if len(result.Image) > 0 {
-				messages = append(messages, Message{Role: "user",
-					Content: []Part{{Type: "text", Text: "Here is the picture you asked for, " +
-						"taken while your head pointed at " + result.Pose.heading() + "."},
-						ImagePart(result.Image)}})
-			}
-			if tc.Function.Name == "say" {
-				a.remember(result)
-			}
+		more, err := a.round(ctx, &messages, defs)
+		if err != nil || !more {
+			return err
 		}
 	}
-	a.log.Printf("turn hit the %d tool call cap", a.cfg.MaxToolRun)
+	a.log.Printf("turn hit the %d round cap", a.cfg.MaxToolCalls)
 	return nil
+}
+
+// windDown is what a turn past its budget is told. The tools stay offered in the
+// round that follows, so say still works there.
+const windDown = "That is the time you had. Leave one short line about what you " +
+	"found, then stop."
+
+// round sends the transcript once and carries out what comes back. more=false
+// means the model asked for no tools, which is how a turn normally ends.
+func (a *Agent) round(ctx context.Context, messages *[]Message, defs []Tool) (more bool, err error) {
+	comp, err := a.llm.Chat(ctx, *messages, defs)
+	if err != nil {
+		return false, err
+	}
+	if len(comp.ToolCalls) == 0 {
+		if comp.Content != "" {
+			a.log.Printf("said: %s", comp.Content)
+		}
+		return false, nil
+	}
+	*messages = append(*messages, Message{Role: "assistant", Content: comp.Content,
+		ToolCalls: comp.ToolCalls, Reasoning: comp.Reasoning})
+
+	for _, tc := range comp.ToolCalls {
+		args := map[string]any{}
+		if tc.Function.Arguments != "" {
+			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		}
+		result, err := a.tools.Run(ctx, tc.Function.Name, args)
+		if err != nil {
+			a.log.Printf("tool %s: %v", tc.Function.Name, err)
+			result = Result{Text: fmt.Sprintf(`{"error":%q}`, err.Error())}
+		}
+		a.log.Printf("tool %s(%s) -> %s", tc.Function.Name,
+			clip(tc.Function.Arguments, 120), clip(result.Text, 200))
+		*messages = append(*messages, Message{Role: "tool", Content: result.Text,
+			ToolCallID: tc.ID})
+		if len(result.Image) > 0 {
+			*messages = append(*messages, Message{Role: "user",
+				Content: []Part{{Type: "text", Text: "Here is the picture you asked for, " +
+					"taken while your head pointed at " + result.Pose.heading() + "."},
+					ImagePart(result.Image)}})
+		}
+		if tc.Function.Name == "say" {
+			a.remember(result)
+		}
+	}
+	return true, nil
 }
 
 // brief is the standing context: what the robot is and what it recently said, so

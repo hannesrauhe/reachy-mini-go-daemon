@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	jpg "image/jpeg"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -67,6 +68,37 @@ func TestThumbnailChangeSeparatesStillFromMoved(t *testing.T) {
 	}
 	if d := a.change(c); d < 10 {
 		t.Errorf("a white block appearing changed only %v, want well above threshold", d)
+	}
+}
+
+func TestMotionTriggerCarriesTheFramesItCompared(t *testing.T) {
+	before, after := []byte("before-frame"), []byte("after-frame")
+	trig := Trigger{Reason: "motion", Motion: &Motion{Change: 12.5, Before: before, After: after}}
+
+	// The turn log prints this verbatim, so the frames must stay out of it.
+	if s := trig.String(); strings.Contains(s, "before-frame") {
+		t.Errorf("trigger JSON carries pixels: %s", s)
+	}
+
+	parts, ok := trig.parts().([]Part)
+	if !ok || len(parts) != 3 {
+		t.Fatalf("%+v, want a text part and two pictures", trig.parts())
+	}
+	if !strings.Contains(parts[0].Text, "before") {
+		t.Errorf("text = %q", parts[0].Text)
+	}
+	for i, want := range [][]byte{before, after} {
+		got, err := decodeDataURI(parts[i+1].ImageURL.URL)
+		if err != nil {
+			t.Fatalf("part %d: %v", i+1, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("part %d = %q, want %q", i+1, got, want)
+		}
+	}
+
+	if plain := (Trigger{Reason: "idle"}).parts(); plain != "What just happened: {\"reason\":\"idle\"}" {
+		t.Errorf("a trigger with no frames became %+v", plain)
 	}
 }
 
@@ -205,6 +237,44 @@ func TestAntennaTorqueNeedsASide(t *testing.T) {
 	}
 	if len(calls) != 0 {
 		t.Errorf("a refused call reached the daemon: %+v", calls)
+	}
+}
+
+// A turn that runs out of time gets one wind-down round instead of a hard cut, so
+// it ends with a line. The model here never stops asking for tools on its own.
+func TestTurnBudgetWindsDownInsteadOfCutting(t *testing.T) {
+	const budget = 20 * time.Millisecond
+	var trips int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			trips++
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), "time you had") {
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"someone moved"}}]}`)
+				return
+			}
+			// Oversleeping the budget here is what makes the expiry certain
+			// rather than a race: round 0 cannot finish before it passes.
+			time.Sleep(4 * budget)
+			fmt.Fprint(w, `{"choices":[{"finish_reason":"tool_calls","message":{`+
+				`"tool_calls":[{"id":"c","function":{"name":"clock","arguments":"{}"}}]}}]}`)
+		default:
+			fmt.Fprint(w, `{"motors":[]}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := Config{LLMBase: srv.URL + "/v1", LLMModel: "test", LogDir: t.TempDir(),
+		MaxToolCalls: 24, TurnBudget: budget, MemorySlots: 4}
+	a := New(cfg, testLogger())
+	if err := a.runTurn(t.Context(), Trigger{Reason: "test"}); err != nil {
+		t.Fatalf("runTurn: %v", err)
+	}
+	// Round 0 always runs; the budget then expires, and the wind-down round is
+	// the last request. Anything past that means the budget did not bind.
+	if trips != 2 {
+		t.Errorf("%d model calls, want the budget to cut the turn after one", trips)
 	}
 }
 
