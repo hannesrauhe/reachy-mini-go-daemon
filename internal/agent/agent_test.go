@@ -3,13 +3,17 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	jpg "image/jpeg"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -66,7 +70,7 @@ func TestThumbnailChangeSeparatesStillFromMoved(t *testing.T) {
 	}
 }
 
-func TestAntennaRadMatchesTheUINamedPoses(t *testing.T) {
+func TestAntennaAnglesMatchTheUINamedPoses(t *testing.T) {
 	// The presets in ui/index.html are the ground truth for the mirror: up is what
 	// /home parks, droop is what /sleep parks, waggle is both tilted the same
 	// physical way. If the sign convention drifts, these fail together.
@@ -81,14 +85,126 @@ func TestAntennaRadMatchesTheUINamedPoses(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			left, right := antennaRad(tc.upDeg)
-			if diff := abs(right - tc.right); diff > 0.005 {
-				t.Errorf("right = %v, want %v (off by %v)", right, tc.right, diff)
+			if diff := abs(antennaRightRad(tc.upDeg) - tc.right); diff > 0.005 {
+				t.Errorf("right = %v, want %v (off by %v)", antennaRightRad(tc.upDeg), tc.right, diff)
 			}
-			if diff := abs(left - tc.left); diff > 0.005 {
-				t.Errorf("left = %v, want %v (off by %v)", left, tc.left, diff)
+			if diff := abs(antennaLeftRad(tc.upDeg) - tc.left); diff > 0.005 {
+				t.Errorf("left = %v, want %v (off by %v)", antennaLeftRad(tc.upDeg), tc.left, diff)
 			}
 		})
+	}
+}
+
+type daemonCall struct {
+	path string
+	body map[string]any
+}
+
+// daemonTools answers the paths the antenna tools post to and records the bodies,
+// so the wire format is what gets asserted rather than a Go struct that could
+// drift from it.
+func daemonTools(t *testing.T, calls *[]daemonCall) *Tools {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode %s: %v", r.URL.Path, err)
+		}
+		*calls = append(*calls, daemonCall{path: r.URL.Path, body: body})
+		fmt.Fprint(w, `{"pose":{"left":0.1,"right":0.2}}`)
+	}))
+	t.Cleanup(srv.Close)
+	return NewTools(NewClient(srv.URL), NewSense(nil, Config{}, testLogger()),
+		NewNotices(time.Minute), nil, testLogger(), 640)
+}
+
+func TestAntennaSidesMoveIndependently(t *testing.T) {
+	tick := 2 * math.Pi / 4096
+	tests := []struct {
+		name    string
+		args    map[string]any
+		wantKey []string
+		left    float64
+		right   float64
+	}{
+		{"left only", map[string]any{"left_deg": 20.0}, []string{"left"}, antennaLeftRad(20), 0},
+		{"right only", map[string]any{"right_deg": 20.0}, []string{"right"}, 0, antennaRightRad(20)},
+		{"both", map[string]any{"left_deg": 10.0, "right_deg": -30.0},
+			[]string{"left", "right"}, antennaLeftRad(10), antennaRightRad(-30)},
+		{"preset fills both", map[string]any{"preset": "waggle"},
+			[]string{"left", "right"}, antennaLeftRad(44), antennaRightRad(44)},
+		{"sides beat preset", map[string]any{"preset": "droop", "left_deg": 5.0},
+			[]string{"left"}, antennaLeftRad(5), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []daemonCall
+			if _, err := daemonTools(t, &calls).Run(t.Context(), "antenna_pose", tc.args); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if len(calls) != 1 || calls[0].path != "/antennas" {
+				t.Fatalf("calls: %+v", calls)
+			}
+			got := calls[0].body
+			if len(got) != len(tc.wantKey) {
+				t.Fatalf("body %v, want only %v", got, tc.wantKey)
+			}
+			for _, k := range tc.wantKey {
+				rad, ok := got[k].(float64)
+				if !ok {
+					t.Fatalf("%s missing from %v", k, got)
+				}
+				want := tc.left
+				if k == "right" {
+					want = tc.right
+				}
+				if abs(rad-want) > tick {
+					t.Errorf("%s = %v, want %v", k, rad, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAntennaPoseNeedsAnAngle(t *testing.T) {
+	var calls []daemonCall
+	res, err := daemonTools(t, &calls).Run(t.Context(), "antenna_pose", map[string]any{"preset": "nope"})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(res.Text, "left_deg") {
+		t.Errorf("refusal does not name the angles: %s", res.Text)
+	}
+	if len(calls) != 0 {
+		t.Errorf("a refused call reached the daemon: %+v", calls)
+	}
+}
+
+func TestAntennaTorquePassesBothSidesThrough(t *testing.T) {
+	var calls []daemonCall
+	if _, err := daemonTools(t, &calls).Run(t.Context(), "antenna_torque",
+		map[string]any{"left": false, "right": true}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(calls) != 1 || calls[0].path != "/antennas/torque" {
+		t.Fatalf("calls: %+v", calls)
+	}
+	if calls[0].body["left"] != false || calls[0].body["right"] != true {
+		t.Errorf("sides did not reach the daemon: %v", calls[0].body)
+	}
+}
+
+func TestAntennaTorqueNeedsASide(t *testing.T) {
+	var calls []daemonCall
+	res, err := daemonTools(t, &calls).Run(t.Context(), "antenna_torque", map[string]any{})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(res.Text, "left") {
+		t.Errorf("refusal does not name the sides: %s", res.Text)
+	}
+	if len(calls) != 0 {
+		t.Errorf("a refused call reached the daemon: %+v", calls)
 	}
 }
 

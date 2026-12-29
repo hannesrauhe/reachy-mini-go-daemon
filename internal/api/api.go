@@ -377,6 +377,13 @@ type antennaRequest struct {
 	Duration float64  `json:"duration"`
 }
 
+// antennaTorqueRequest powers either or both antennas; an omitted field leaves
+// that antenna as it is.
+type antennaTorqueRequest struct {
+	Left  *bool `json:"left"`
+	Right *bool `json:"right"`
+}
+
 func (s *Server) handleAntennas(w http.ResponseWriter, req *http.Request) {
 	if s.robot == nil {
 		http.Error(w, "no robot", http.StatusConflict)
@@ -434,23 +441,45 @@ func (s *Server) handleAntennaTorque(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "no robot", http.StatusConflict)
 		return
 	}
-	var body struct {
-		On bool `json:"on"`
-	}
+	var body antennaTorqueRequest
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	cmd := map[byte]bool{}
+	if body.Right != nil {
+		cmd[rightAntenna] = *body.Right
+	}
+	if body.Left != nil {
+		cmd[leftAntenna] = *body.Left
+	}
+	if len(cmd) == 0 {
+		http.Error(w, "left or right required", http.StatusBadRequest)
+		return
+	}
+	// Only a limp motor belongs in the polled set, so each antenna moves the
+	// watcher on its own: powering one must not stop the other being watched.
+	var on, off []byte
 	for _, id := range []byte{rightAntenna, leftAntenna} {
-		if err := s.robot.SetTorque(id, body.On); err != nil {
+		enable, ok := cmd[id]
+		if !ok {
+			continue
+		}
+		if err := s.robot.SetTorque(id, enable); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if enable {
+			on = append(on, id)
+		} else {
+			off = append(off, id)
+		}
 	}
-	if body.On {
-		s.watch.powered(rightAntenna, leftAntenna)
-	} else {
-		s.watch.setLimp(rightAntenna, leftAntenna)
+	if len(on) > 0 {
+		s.watch.powered(on...)
+	}
+	if len(off) > 0 {
+		s.watch.setLimp(off...)
 	}
 	fmt.Fprintln(w, "ok")
 }

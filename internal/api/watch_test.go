@@ -296,6 +296,39 @@ func TestWatchSkipsDrivenMotors(t *testing.T) {
 	}
 }
 
+// Powering one antenna must not stop the other being polled, so a person pushing
+// the limp one is still reported.
+func TestWatchTorqueOneAntennaKeepsOtherWatched(t *testing.T) {
+	f := &watchFake{positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}}
+	srv := newTestServer(f)
+	defer srv.Close()
+
+	resp, s := watch(t, srv)
+	defer resp.Body.Close()
+	s.next(t) // baseline
+	if code, body := do(t, srv, "POST", "/antennas/torque", `{"right":true}`); code != http.StatusOK {
+		t.Fatalf("torque: %d %s", code, body)
+	}
+
+	time.Sleep(3 * watchEvery)
+	f.move(leftAntenna, 2000+4*watchDeadband)
+	ev := s.next(t)
+	if ev.kind != "state" {
+		t.Fatalf("event after limp drift: %q", ev.kind)
+	}
+	var snap struct {
+		Motors []robot.Sample `json:"motors"`
+	}
+	if err := json.Unmarshal([]byte(ev.data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range snap.Motors {
+		if m.ID == rightAntenna {
+			t.Fatalf("powered antenna was reported as moved: %s", ev.data)
+		}
+	}
+}
+
 // A limp joint drifting past the deadband reaches the client; drift within it
 // does not.
 func TestWatchLimpDrift(t *testing.T) {

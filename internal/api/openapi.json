@@ -293,23 +293,27 @@
     },
     "/antennas/torque": {
       "post": {
-        "summary": "Enable or disable torque on both antennas",
-        "description": "Disabling torque lets the antennas be moved by hand; they droop under gravity.",
+        "summary": "Enable or disable torque on either or both antennas",
+        "description": "Disabling torque lets an antenna be moved by hand, and puts it under /watch observation, so a client learns when a person pushes it. Enabling takes it out of the polled set again. An omitted field leaves that antenna as it is; at least one is required.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["on"],
-                "properties": { "on": { "type": "boolean" } }
-              }
+                "minProperties": 1,
+                "properties": {
+                  "left": { "type": "boolean" },
+                  "right": { "type": "boolean" }
+                }
+              },
+              "example": { "left": false }
             }
           }
         },
         "responses": {
           "200": { "description": "ok" },
-          "400": { "description": "Malformed body" },
+          "400": { "description": "Malformed body or no antenna given" },
           "409": { "$ref": "#/components/responses/NoRobot" },
           "500": { "$ref": "#/components/responses/MotorError" }
         }

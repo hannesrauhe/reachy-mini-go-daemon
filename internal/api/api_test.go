@@ -16,7 +16,7 @@ import (
 
 type fake struct {
 	moved           []move
-	torqued         []bool
+	torqued         []torqueCmd
 	settledAt       int32
 	present         map[byte]int32
 	headPresent     [7]float64
@@ -36,12 +36,17 @@ type move struct {
 	accel uint32
 }
 
+type torqueCmd struct {
+	id byte
+	on bool
+}
+
 func (f *fake) Scan() []robot.State {
 	return []robot.State{{Name: "right_antenna", ID: 17, Online: true}}
 }
 
 func (f *fake) SetTorque(id byte, on bool) error {
-	f.torqued = append(f.torqued, on)
+	f.torqued = append(f.torqued, torqueCmd{id, on})
 	return nil
 }
 
@@ -287,11 +292,39 @@ func TestAntennaTorque(t *testing.T) {
 	f := &fake{}
 	srv := newTestServer(f)
 	defer srv.Close()
-	if code, _ := do(t, srv, "POST", "/antennas/torque", `{"on":false}`); code != 200 {
+	if code, _ := do(t, srv, "POST", "/antennas/torque", `{"left":false,"right":false}`); code != 200 {
 		t.Fatalf("antenna torque: %d", code)
 	}
-	if len(f.torqued) != 2 || f.torqued[0] {
+	if len(f.torqued) != 2 || f.torqued[0].on {
 		t.Fatalf("antenna torque not applied to both: %v", f.torqued)
+	}
+}
+
+// One antenna powered must not take the other out of the polled set, or a person
+// pushing the limp one goes unnoticed.
+func TestAntennaTorqueOneSideOnly(t *testing.T) {
+	f := &fake{}
+	srv := newTestServer(f)
+	defer srv.Close()
+	if code, body := do(t, srv, "POST", "/antennas/torque", `{"left":true}`); code != 200 {
+		t.Fatalf("one-sided torque: %d %s", code, body)
+	}
+	if len(f.torqued) != 1 || f.torqued[0].id != leftAntenna || !f.torqued[0].on {
+		t.Fatalf("torque reached the wrong motor: %v", f.torqued)
+	}
+}
+
+func TestAntennaTorqueNeedsAnAntenna(t *testing.T) {
+	f := &fake{}
+	srv := newTestServer(f)
+	defer srv.Close()
+	for _, body := range []string{`{}`, `{"on":false}`} {
+		if code, _ := do(t, srv, "POST", "/antennas/torque", body); code != 400 {
+			t.Fatalf("%s: %d, want 400", body, code)
+		}
+	}
+	if len(f.torqued) != 0 {
+		t.Fatalf("a refused request must not touch the bus: %v", f.torqued)
 	}
 }
 
@@ -727,8 +760,8 @@ func TestSleep(t *testing.T) {
 	if len(f.torqued) != 9 {
 		t.Fatalf("torque should drop on all 9 motors: %v", f.torqued)
 	}
-	for _, on := range f.torqued {
-		if on {
+	for _, tc := range f.torqued {
+		if tc.on {
 			t.Fatalf("torque must go off, not on: %v", f.torqued)
 		}
 	}
@@ -779,8 +812,8 @@ func TestSleepTorqueOffOnFailure(t *testing.T) {
 	if len(f.torqued) != 9 {
 		t.Fatalf("torque must drop on all 9 motors despite the failure: %v", f.torqued)
 	}
-	for _, on := range f.torqued {
-		if on {
+	for _, tc := range f.torqued {
+		if tc.on {
 			t.Fatalf("torque must go off, not on: %v", f.torqued)
 		}
 	}

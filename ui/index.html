@@ -440,7 +440,7 @@ document.addEventListener('alpine:init', () => {
       if (this.busy) return
       this.busy = true
       try {
-        const res = await this.post('/antennas/torque', { on: false })
+        const res = await this.post('/antennas/torque', { left: false, right: false })
         const data = await this.read(res)
         if (res.ok) {
           this.status = 'antenna torque off'

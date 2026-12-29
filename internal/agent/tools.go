@@ -10,26 +10,21 @@ import (
 	"time"
 )
 
-// Antenna geometry, derived rather than guessed. The antennas are mounted
-// mirrored, so one physical swing is opposite signs on the two motors. Solving
-// that from the daemon's own poses: home is (right -0.1745, left +0.1745) and
-// sleep is (right -3.05, left +3.05), both of which are one shared deflection,
-// and sleep's is negative and folded down. So a shared deflection d maps as
-// below and positive d means up.
+// Antenna geometry, solved from the daemon's own poses rather than guessed: home
+// is (right -0.1745, left +0.1745) and sleep (right -3.05, left +3.05), each one
+// shared deflection, so the pair is mounted mirrored. Positive d means up.
 const (
 	homeRightRad = -0.1745
 	homeLeftRad  = +0.1745
 	droopDeg     = -164.7 // both antennas folded, as /sleep leaves them
 )
 
-// antennaRad turns one shared up-deflection into the two motor angles. The
-// antennas are mounted mirrored, so a shared physical swing is opposite signs:
-// home is (right -0.1745, left +0.1745) and sleep is (right -3.05, left +3.05),
-// both a single deflection, and sleep's is negative and folded down. So positive
-// d means up. Returned in the order the request body is filled: left, right.
-func antennaRad(upDeg float64) (left, right float64) {
-	d := upDeg * math.Pi / 180
-	return homeLeftRad - d, homeRightRad + d
+func antennaLeftRad(upDeg float64) float64 {
+	return homeLeftRad - upDeg*math.Pi/180
+}
+
+func antennaRightRad(upDeg float64) float64 {
+	return homeRightRad + upDeg*math.Pi/180
 }
 
 // Tool is what the model can do. Everything it can say about the head is a
@@ -51,7 +46,6 @@ type poseState struct {
 	PitchDeg float64 `json:"pitch_deg"`
 	YawDeg   float64 `json:"yaw_deg"`
 	TorsoDeg float64 `json:"torso_deg"`
-	Asleep   bool    `json:"asleep"`
 }
 
 func NewTools(client *Client, sense *Sense, notices *Notices, memory *Memory, logger *log.Logger, lookWide int) *Tools {
@@ -84,9 +78,7 @@ func (t *Tools) Defs() []Tool {
 			Name: "look",
 			Description: "Take a photograph and see it. The camera is mounted on the head, so the " +
 				"picture shows whatever the head is currently facing.",
-			Params: obj(map[string]any{
-				"question": str("What you want to work out from the picture."),
-			}, nil),
+			Params: obj(map[string]any{}, nil),
 		},
 		{
 			Name: "move_head",
@@ -102,24 +94,27 @@ func (t *Tools) Defs() []Tool {
 		},
 		{
 			Name: "antenna_pose",
-			Description: "Move the two antennas. They are the two flexible whiskers on the sides of " +
-				"the head and they express mood. Give either a named pose or an up angle.",
+			Description: "Move the antenna whiskers, which express mood. Give a named pose, or an " +
+				"angle for either side on its own. Positive raises an antenna, 0 is neutral, -165 " +
+				"folds it down. A side you leave out stays where it is.",
 			Params: obj(map[string]any{
 				"preset": map[string]any{"type": "string", "enum": []string{"up", "droop", "waggle"},
 					"description": "up = raised, as after waking. droop = folded down, as in sleep. waggle = both tilted up about 44 degrees."},
-				"up_deg":   map[string]any{"type": "number", "description": "Both antennas swung together, in degrees above neutral. 0 is neutral, 0 to -165 folds them down, positive raises them."},
-				"duration": glide(),
+				"left_deg":  map[string]any{"type": "number", "description": "Left antenna, degrees above neutral. Positive is up."},
+				"right_deg": map[string]any{"type": "number", "description": "Right antenna, degrees above neutral. Positive is up."},
+				"duration":  glide(),
 			}, nil),
 		},
 		{
-			Name:        "home",
-			Description: "Stand the robot up at its neutral pose: torso straight, head level, antennas raised. Do this before moving a robot that is asleep.",
-			Params:      obj(map[string]any{"duration": glide()}, nil),
-		},
-		{
-			Name:        "sleep",
-			Description: "Fold the robot into its resting pose and cut power to the motors, so it is limp and safe. It cannot move again until it goes home.",
-			Params:      obj(map[string]any{"duration": glide()}, nil),
+			Name: "antenna_torque",
+			Description: "Switch the holding power of an antenna on or off. Off leaves it limp, so a " +
+				"person can push it and you are told when they do; it also stops holding itself up " +
+				"and stays wherever it is left. On makes it movable again. Moving an antenna powers " +
+				"it, whatever you set here.",
+			Params: obj(map[string]any{
+				"left":  boolean("True holds its position, false releases it."),
+				"right": boolean("True holds its position, false releases it."),
+			}, nil),
 		},
 		{
 			Name:        "get_state",
@@ -159,6 +154,10 @@ func str(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
 
+func boolean(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+
 func glide() map[string]any {
 	return map[string]any{"type": "number", "minimum": 0.1, "maximum": 10,
 		"description": "Glide time in seconds; longer is slower. Omit for the default."}
@@ -171,15 +170,13 @@ func (t *Tools) Run(ctx context.Context, name string, args map[string]any) (Resu
 	case "say":
 		return t.say(args), nil
 	case "look":
-		return t.look(ctx, args)
+		return t.look(ctx)
 	case "move_head":
 		return t.moveHead(ctx, args)
 	case "antenna_pose":
 		return t.antennas(ctx, args)
-	case "home":
-		return t.shortcut(ctx, "/home", args, false)
-	case "sleep":
-		return t.shortcut(ctx, "/sleep", args, true)
+	case "antenna_torque":
+		return t.antennaTorque(ctx, args)
 	case "get_state":
 		return t.state(ctx)
 	case "clock":
@@ -218,27 +215,19 @@ func (t *Tools) say(args map[string]any) Result {
 	return Result{Text: `{"shown":true}`}
 }
 
-func (t *Tools) look(ctx context.Context, args map[string]any) (Result, error) {
+func (t *Tools) look(ctx context.Context) (Result, error) {
 	frame, err := t.client.Snapshot(ctx, t.lookWide, 70)
 	if err != nil {
 		return Result{Text: fmt.Sprintf(`{"error":%q}`, err.Error())}, nil
 	}
-	q, _ := args["question"].(string)
-	note := "the picture is attached"
-	if q != "" {
-		note = "answering: " + q
-	}
 	return Result{
-		Text:  fmt.Sprintf(`{"taken":true,"note":%q}`, note),
+		Text:  `{"taken":true,"note":"the picture is attached"}`,
 		Image: frame,
 		Pose:  t.whereIAm(),
 	}, nil
 }
 
 func (t *Tools) moveHead(ctx context.Context, args map[string]any) (Result, error) {
-	if t.pose.Asleep {
-		return Result{Text: `{"moved":false,"reason":"the robot is asleep; call home first"}`}, nil
-	}
 	body := map[string]any{}
 	for key, name := range map[string]string{"pitch_deg": "pitch", "yaw_deg": "yaw"} {
 		if v, ok := num(args[key]); ok {
@@ -260,22 +249,18 @@ func (t *Tools) moveHead(ctx context.Context, args map[string]any) (Result, erro
 
 func (t *Tools) antennas(ctx context.Context, args map[string]any) (Result, error) {
 	body := map[string]any{}
-	switch preset, _ := args["preset"].(string); preset {
-	case "up":
-		body["left"], body["right"] = antennaRad(0)
-	case "droop":
-		body["left"], body["right"] = antennaRad(droopDeg)
-	case "waggle":
-		body["left"], body["right"] = antennaRad(44)
-	case "":
-		if up, ok := num(args["up_deg"]); ok {
-			body["left"], body["right"] = antennaRad(up)
-		}
-	default:
-		return Result{Text: fmt.Sprintf(`{"moved":false,"reason":%q}`, "unknown preset "+preset)}, nil
+	if up, ok := num(args["left_deg"]); ok {
+		body["left"] = antennaLeftRad(up)
 	}
-	if _, ok := body["left"]; !ok {
-		return Result{Text: `{"moved":false,"reason":"give preset or up_deg"}`}, nil
+	if up, ok := num(args["right_deg"]); ok {
+		body["right"] = antennaRightRad(up)
+	}
+	if len(body) == 0 {
+		up, ok := presetDeg(args)
+		if !ok {
+			return Result{Text: `{"moved":false,"reason":"give preset or left_deg/right_deg"}`}, nil
+		}
+		body["left"], body["right"] = antennaLeftRad(up), antennaRightRad(up)
 	}
 	addDuration(body, args)
 
@@ -284,38 +269,37 @@ func (t *Tools) antennas(ctx context.Context, args map[string]any) (Result, erro
 	if err != nil {
 		return Result{}, err
 	}
-	if !reply.OK() {
-		return Result{Text: compact(reply)}, nil
-	}
 	return Result{Text: compact(reply)}, nil
 }
 
-func (t *Tools) shortcut(ctx context.Context, path string, args map[string]any, asleep bool) (Result, error) {
-	body := map[string]any{}
-	if d, ok := num(args["duration"]); ok {
-		body["duration"] = d
+// presetDeg maps the mood names onto the shared up-angle each one implies.
+func presetDeg(args map[string]any) (float64, bool) {
+	switch preset, _ := args["preset"].(string); preset {
+	case "up":
+		return 0, true
+	case "droop":
+		return droopDeg, true
+	case "waggle":
+		return 44, true
 	}
-	// Home and Sleep each write the head and then the antennas, so each causes
-	// two command events of the same kind.
-	t.sense.ExpectMove(kindOf(path), 2)
-	reply, err := t.client.Post(ctx, path, body)
+	return 0, false
+}
+
+func (t *Tools) antennaTorque(ctx context.Context, args map[string]any) (Result, error) {
+	body := map[string]any{}
+	for _, side := range []string{"left", "right"} {
+		if on, ok := args[side].(bool); ok {
+			body[side] = on
+		}
+	}
+	if len(body) == 0 {
+		return Result{Text: `{"done":false,"reason":"give left or right"}`}, nil
+	}
+	reply, err := t.client.Post(ctx, "/antennas/torque", body)
 	if err != nil {
 		return Result{}, err
 	}
-	if reply.OK() {
-		t.pose.Asleep = asleep
-		if asleep {
-			t.pose = &poseState{Asleep: true}
-		}
-	}
-	return t.reportMove(path, reply), nil
-}
-
-func kindOf(path string) string {
-	if path == "/home" {
-		return "home"
-	}
-	return "sleep"
+	return Result{Text: compact(reply)}, nil
 }
 
 func (t *Tools) state(ctx context.Context) (Result, error) {
