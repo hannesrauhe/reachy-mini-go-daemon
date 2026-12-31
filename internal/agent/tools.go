@@ -27,13 +27,24 @@ func antennaRightRad(upDeg float64) float64 {
 	return homeRightRad + upDeg*math.Pi/180
 }
 
+// The two below undo the above. What the model asks for and what it is told back
+// have to be the same number, or the mirror reads as a broken sign convention.
+func leftUpDeg(rad float64) float64 {
+	return (homeLeftRad - rad) * 180 / math.Pi
+}
+
+func rightUpDeg(rad float64) float64 {
+	return (rad - homeRightRad) * 180 / math.Pi
+}
+
 // Tool is what the model can do. Everything it can say about the head is a
 // delta: absolute head yaw is a world orientation the model has no way to track,
 // and the daemon already owns the pose the deltas build on.
 type Tools struct {
 	client   *Client
 	sense    *Sense
-	notices  *Notices
+	observed *Notices
+	spoken   *Notices
 	memory   *Memory
 	log      *log.Logger
 	lookWide int
@@ -48,9 +59,9 @@ type poseState struct {
 	TorsoDeg float64 `json:"torso_deg"`
 }
 
-func NewTools(client *Client, sense *Sense, notices *Notices, memory *Memory, logger *log.Logger, lookWide int) *Tools {
-	return &Tools{client: client, sense: sense, notices: notices, memory: memory, log: logger,
-		lookWide: lookWide, started: time.Now(), pose: &poseState{}}
+func NewTools(client *Client, sense *Sense, observed, spoken *Notices, memory *Memory, logger *log.Logger, lookWide int) *Tools {
+	return &Tools{client: client, sense: sense, observed: observed, spoken: spoken, memory: memory,
+		log: logger, lookWide: lookWide, started: time.Now(), pose: &poseState{}}
 }
 
 // Result is a tool's answer plus an optional frame to show the model. A tool
@@ -65,13 +76,25 @@ type Result struct {
 func (t *Tools) Defs() []Tool {
 	return []Tool{
 		{
-			Name: "say",
-			Description: "Write one short line on the robot's screen. This is the only way to " +
-				"communicate: there is no sound. One sentence, under 100 characters.",
+			Name: "observe",
+			Description: "Write one short line on the robot's screen, for whoever is watching to " +
+				"follow. This is where what you notice goes: what changed, what you concluded, what " +
+				"you are about to do. Nobody is spoken to here. One sentence, under 100 characters.",
 			Params: obj(map[string]any{
 				"text": str("What to show. Short."),
 				"tone": map[string]any{"type": "string", "enum": []string{"ok", "warn", "bad"},
 					"description": "Colour of the line. Default ok."},
+			}, []string{"text"}),
+		},
+		{
+			Name: "say",
+			Description: "Say one sentence out loud to the person in front of you. Address them " +
+				"directly: greet them, answer them, ask them for something. What you notice about the " +
+				"room belongs in observe instead. The line also appears on the screen, so do not " +
+				"observe it a second time. A person can turn the sound off, which still shows it. " +
+				"One sentence, under 100 characters.",
+			Params: obj(map[string]any{
+				"text": str("What to say, in the second person. Short."),
 			}, []string{"text"}),
 		},
 		{
@@ -100,8 +123,8 @@ func (t *Tools) Defs() []Tool {
 			Params: obj(map[string]any{
 				"preset": map[string]any{"type": "string", "enum": []string{"up", "droop", "waggle"},
 					"description": "up = raised, as after waking. droop = folded down, as in sleep. waggle = both tilted up about 44 degrees."},
-				"left_deg":  map[string]any{"type": "number", "description": "Left antenna, degrees above neutral. Positive is up."},
-				"right_deg": map[string]any{"type": "number", "description": "Right antenna, degrees above neutral. Positive is up."},
+				"left_deg":  map[string]any{"type": "number", "description": "Left antenna, how far above neutral to hold it. Positive is up. Not a turn from where it is now."},
+				"right_deg": map[string]any{"type": "number", "description": "Right antenna, how far above neutral to hold it. Positive is up. Not a turn from where it is now."},
 				"duration":  glide(),
 			}, nil),
 		},
@@ -167,6 +190,8 @@ func glide() map[string]any {
 // back as a Result carrying the daemon's own explanation.
 func (t *Tools) Run(ctx context.Context, name string, args map[string]any) (Result, error) {
 	switch name {
+	case "observe":
+		return t.observe(args), nil
 	case "say":
 		return t.say(args), nil
 	case "look":
@@ -206,10 +231,19 @@ func (t *Tools) clock() Result {
 	})}
 }
 
-func (t *Tools) say(args map[string]any) Result {
+func (t *Tools) observe(args map[string]any) Result {
 	text, _ := args["text"].(string)
 	tone, _ := args["tone"].(string)
-	if !t.notices.Set(text, tone) {
+	return shown(t.observed.Set(text, tone))
+}
+
+func (t *Tools) say(args map[string]any) Result {
+	text, _ := args["text"].(string)
+	return shown(t.spoken.Set(text, "ok"))
+}
+
+func shown(ok bool) Result {
+	if !ok {
 		return Result{Text: `{"shown":false,"reason":"too soon after the last message"}`}
 	}
 	return Result{Text: `{"shown":true}`}
@@ -269,7 +303,25 @@ func (t *Tools) antennas(ctx context.Context, args map[string]any) (Result, erro
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Text: compact(reply)}, nil
+	if !reply.OK() {
+		return Result{Text: compact(reply)}, nil
+	}
+	return Result{Text: mustJSON(map[string]any{"antennas": antennaUpDeg(reply.Body["pose"])})}, nil
+}
+
+// antennaUpDeg restates the daemon's mirrored motor angles as the up-angles the
+// tool takes, under the same keys, so asking for 45 and being told 45 is one
+// reading rather than a contradiction to explain away.
+func antennaUpDeg(pose any) map[string]any {
+	out := map[string]any{}
+	angles, _ := pose.(map[string]any)
+	if rad, ok := angles["left"].(float64); ok {
+		out["left_deg"] = round1(leftUpDeg(rad))
+	}
+	if rad, ok := angles["right"].(float64); ok {
+		out["right_deg"] = round1(rightUpDeg(rad))
+	}
+	return out
 }
 
 // presetDeg maps the mood names onto the shared up-angle each one implies.
@@ -334,8 +386,15 @@ func (t *Tools) state(ctx context.Context) (Result, error) {
 		if len(m.Name) > 7 && m.Name[:7] == "stewart" {
 			continue
 		}
+		deg := m.Rad * 180 / math.Pi
+		switch m.Name {
+		case "left_antenna":
+			deg = leftUpDeg(m.Rad)
+		case "right_antenna":
+			deg = rightUpDeg(m.Rad)
+		}
 		list = append(list, map[string]any{
-			"name": m.Name, "deg": round1(m.Rad * 180 / math.Pi), "torque_on": m.Torque,
+			"name": m.Name, "deg": round1(deg), "torque_on": m.Torque,
 		})
 	}
 	out["motors"] = list
@@ -358,9 +417,6 @@ func (t *Tools) reportMove(what string, reply Reply) Result {
 			TorsoDeg: round1(rad("torso") * 180 / math.Pi),
 		}
 		out["pose"] = t.pose
-	}
-	if v, ok := reply.Body["pose"].(map[string]any); ok && v["left"] != nil {
-		out["antennas"] = v
 	}
 	if settled, ok := reply.Body["settled"].(bool); ok {
 		out["settled"] = settled

@@ -42,12 +42,16 @@
   .status { margin-top: .75rem; min-height: 1.4em; color: #9aa0a6 }
   .status.ok { color: #7fd18a } .status.warn { color: #e8b96a } .status.bad { color: #e57373 }
   .hint { color: #6b7178; font-size: 12px }
-  /* What the robot says, not what the last button did. */
-  .speech { margin: .75rem 0 0; min-height: 1.5em; padding: .45rem .7rem; border-radius: 6px;
-            background: #1b1e23; border: 1px solid #2b2f36; color: #cfd3d8 }
-  .speech:empty { display: none }
-  .speech.ok { border-color: #2f5d3a } .speech.warn { border-color: #6b5327 }
-  .speech.bad { border-color: #6b3030 }
+  /* What the robot notices, not what the last button did. */
+  .observe { margin: .75rem 0 0; min-height: 1.5em; padding: .45rem .7rem; border-radius: 6px;
+             background: #1b1e23; border: 1px solid #2b2f36; color: #cfd3d8 }
+  .observe:empty { display: none }
+  .observe.ok { border-color: #2f5d3a } .observe.warn { border-color: #6b5327 }
+  .observe.bad { border-color: #6b3030 }
+  /* What the robot says to a person. Shown whether or not the sound is on. */
+  .say { margin: .75rem 0 0; min-height: 1.5em; padding: .5rem .8rem; border-radius: 14px 14px 14px 4px;
+         background: #22281f; border: 1px solid #47603c; color: #e6efdf; font-size: 1.05rem }
+  .say:empty { display: none }
   /* What the model chose to remember, oldest first like the brief it sees. */
   .memory { margin: .5rem 0 0; font-size: 12px; color: #9aa0a6 }
   .memory .cap { color: #6b7178 }
@@ -67,7 +71,9 @@
     <p class="note" x-show="!camLive || camBroken" x-text="camNote"></p>
   </div>
 
-  <p class="speech" :class="speechTone" x-show="speech" x-text="speech"></p>
+  <p class="say" x-show="said" x-text="said"></p>
+
+  <p class="observe" :class="observedTone" x-show="observed" x-text="observed"></p>
 
   <div class="memory" x-show="agentReachable && memoryUsed">
     <span class="cap" x-text="`memory ${memoryUsed}/${memory.max}`"></span>
@@ -84,6 +90,9 @@
     <button @click="toggleArmed()" :class="{ off: !armed }" x-show="agentReachable"
             x-text="armed ? 'agent: on' : 'agent: off'"
             title="let the model watch and move the robot"></button>
+    <button @click="toggleSound()" :class="{ off: !soundOn }" x-show="agentReachable"
+            x-text="soundOn ? 'sound: on' : 'sound: off'"
+            title="let the robot speak out loud"></button>
   </div>
 
   <div class="row">
@@ -180,12 +189,16 @@ document.addEventListener('alpine:init', () => {
 
     // The agent is a separate process with its own port; the container's nginx
     // puts it at /agent next to /api. Pointed at a bare daemon there is no
-    // agent to reach, so the toggle stays hidden rather than always erroring.
-    agent: null,
+    // agent to reach, so the toggles stay hidden rather than always erroring.
     agentReachable: false,
     armed: true,
-    speech: '',
-    speechTone: 'ok',
+    streams: [],
+    observed: '',
+    observedTone: 'ok',
+    said: '',
+    // Off until clicked: a page that spoke on its own would be muted by the
+    // browser anyway, and surprising the room is worse than staying quiet.
+    soundOn: false,
     memory: { slots: [], max: 0 },
 
     pose: { pitch: 0, yaw: 0, torso: 0 },
@@ -295,32 +308,65 @@ document.addEventListener('alpine:init', () => {
     save() { localStorage.setItem('reachyBase', this.base); this.reloadCam(); this.openWatch(); this.openAgent() },
     reloadCam() { this.camNonce = Date.now() },
 
-    // The robot's own messages, on a stream independent of Home/Sleep: the agent
+    // The robot's own two channels, on streams independent of Home/Sleep: the agent
     // has something to say whether or not the camera is running.
     openAgent() {
-      this.agent?.close()
+      this.closeStreams()
       this.agentReachable = false
       this.memory = { slots: [], max: 0 }
-      const src = new EventSource(this.agentBase + '/notice')
-      this.agent = src
-      src.addEventListener('open', () => { this.agentReachable = true })
-      src.addEventListener('notice', (e) => {
-        const n = JSON.parse(e.data)
-        if (n.text) { this.speech = n.text; this.speechTone = n.tone || 'ok' }
-      })
-      // EventSource retries on its own, so a failure that never opened means
-      // there is no agent here at all. Stop knocking and hide the toggle.
-      src.addEventListener('error', () => {
-        if (!this.agentReachable) { src.close(); this.agent = null }
-      })
-      fetch(this.agentBase + '/last')
-        .then((r) => (r.ok ? r.json() : null))
-        .then((n) => { if (n?.text) { this.speech = n.text; this.speechTone = n.tone || 'ok' } })
-        .catch(() => {})
+      this.streams = [
+        this.openStream('/notice', 'notice', (n) => {
+          if (n.text) { this.observed = n.text; this.observedTone = n.tone || 'ok' }
+        }),
+        this.openStream('/speech', 'speech', (n, replay) => this.speak(n, replay)),
+      ]
       fetch(this.agentBase + '/arm')
         .then((r) => (r.ok ? r.json() : null))
         .then((a) => { if (a && typeof a.armed === 'boolean') this.armed = a.armed })
         .catch(() => {})
+    },
+
+    // A stream sends the line it is holding the moment it connects, so a page
+    // opened late still shows it. `replay` marks that one event per connection.
+    openStream(path, event, onMessage) {
+      const src = new EventSource(this.agentBase + path)
+      let replay = true, opened = false
+      src.addEventListener('open', () => { this.agentReachable = true; replay = true; opened = true })
+      src.addEventListener(event, (e) => {
+        const wasReplay = replay
+        replay = false
+        onMessage(JSON.parse(e.data), wasReplay)
+      })
+      // EventSource retries on its own, so a stream that never once opened faces
+      // nothing there — an agent too old to have this route, or none at all.
+      src.addEventListener('error', () => {
+        if (opened) return
+        src.close()
+        this.streams = this.streams.filter((s) => s !== src)
+      })
+      return src
+    },
+
+    closeStreams() {
+      for (const src of this.streams) src.close()
+      this.streams = []
+    },
+
+    // The line shows either way: it is the robot talking to the room, and the
+    // sound being off should not hide what it meant.
+    speak(n, replay) {
+      if (!n.text) return
+      this.said = n.text
+      if (!this.soundOn || replay || !window.speechSynthesis) return
+      window.speechSynthesis.cancel()
+      window.speechSynthesis.speak(new SpeechSynthesisUtterance(n.text))
+    },
+
+    toggleSound() {
+      this.soundOn = !this.soundOn
+      // The browser only lets a page speak once a person has touched it, so this
+      // click is also what unlocks the voice.
+      window.speechSynthesis?.cancel()
     },
 
     async toggleArmed() {

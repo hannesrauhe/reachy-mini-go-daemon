@@ -7,8 +7,11 @@ import (
 )
 
 // Handler is the agent's own interface, which nginx exposes under /agent/.
-// It is deliberately small: the web UI reads notices and flips the armed flag,
-// and nothing else is meant to be called by a person.
+// It is deliberately small: the web UI follows the robot's two channels and flips
+// the armed flag, and nothing else is meant to be called by a person.
+//
+// /last answers for the screen line only. A stream that sends the current message
+// the moment a client connects needs no second way to ask for it.
 func (a *Agent) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -17,8 +20,9 @@ func (a *Agent) Handler() http.Handler {
 			"armed": a.Armed(), "model": a.llm.Model(),
 		})
 	})
-	mux.Handle("GET /last", a.notices)
-	mux.HandleFunc("GET /notice", a.notices.StreamHTTP)
+	mux.Handle("GET /last", a.observed)
+	mux.HandleFunc("GET /notice", a.observed.Stream("notice"))
+	mux.HandleFunc("GET /speech", a.spoken.Stream("speech"))
 	mux.HandleFunc("GET /memory", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{

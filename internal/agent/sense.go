@@ -13,7 +13,7 @@ import (
 // ticks a limp joint wanders by when the bus is read twice.
 const motorDeadband = 0.02
 
-// settleQuiet is how long after one of the agent's own moves it refuses to
+// settleQuiet is the margin on top of a move's own duration that it refuses to
 // believe anything it senses. Without it the agent's own motion is the loudest
 // event in the system and it triggers itself forever.
 const settleQuiet = 700 * time.Millisecond
@@ -54,8 +54,10 @@ func (t Trigger) parts() any {
 	if t.Motion == nil || len(t.Motion.Before) == 0 || len(t.Motion.After) == 0 {
 		return "What just happened: " + t.String()
 	}
-	return []Part{{Type: "text", Text: "What just happened: " + t.String() + ". Your camera saw " +
-		"this: the first picture is before, the second after, both from where you pointed then."},
+	return []Part{{Type: "text", Text: "Something moved in view. Your camera caught it in these " +
+		"two pictures, taken from the same spot a few seconds apart: the first just before, the " +
+		"second just after. The change may be small. Observe in one short line what you see change " +
+		"between them."},
 		ImagePart(t.Motion.Before), ImagePart(t.Motion.After)}
 }
 
@@ -336,7 +338,9 @@ func (s *Sense) onCommand(ce commandEvent) {
 		}
 	}
 	if secs := ce.Duration; secs > 0 {
-		if until := time.Now().Add(time.Duration(secs*float64(time.Second)) + settleQuiet); until.After(s.quiet) {
+		// Outlast one vision poll so a settled frame becomes the baseline, not the move.
+		tail := s.cfg.DiffEvery + settleQuiet
+		if until := time.Now().Add(time.Duration(secs*float64(time.Second)) + tail); until.After(s.quiet) {
 			s.quiet = until
 		}
 	}

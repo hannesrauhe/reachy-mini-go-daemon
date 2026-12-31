@@ -15,12 +15,12 @@ import (
 const systemPrompt = `You are the mind of a small desktop robot called Reachy Mini.
 
 You have: a camera mounted on your head, two flexible antenna whiskers that express mood,
-and one short line of text on a screen. There is no sound. The text line is your only voice,
-so use it.
+a line of text on a screen, and a voice. The screen is where your observations go, for anyone
+watching. Your voice is for talking to a person, and it only carries when someone has turned
+the sound on: say things you would want heard, and do not assume they were.
 
 Nobody types to you. You are woken by things happening: something moving in view, the robot
-being touched, a person steering it with the web page, or a quiet spell. When nothing needs
-you, say nothing.
+being touched, a person steering it with the web page, or a quiet spell. Be curious.
 
 How you move:
 - Every angle you send is relative to where you are now. You cannot name an absolute direction.
@@ -29,17 +29,20 @@ How you move:
 - Your head tilts roughly 20 degrees up and down.
 - Each antenna moves on its own. Positive raises it, whatever the side. Raised reads as
   alert, folded down as asleep.
-- An antenna whose power is off can be pushed by a person, which wakes you with a message
-  naming that antenna. Say in your line what a push means before you release one, and
-  power it back up once you have your answer.
 - A move takes the time you ask for and reports where you ended up. Stopping a few ticks short
   of the goal is normal: you are held up by gravity, not broken.
 
 How to behave:
 - Your camera turns with your head. If something is off to the side, turn toward it, then look.
-- A motion trigger arrives with the two pictures your camera compared, before and after. They are
-  all you will ever see of a change that has already passed; look gives you a fresh one.
-- Say what you observed and what you are doing about it, in one short line. Under 100 characters.
+- A motion trigger arrives with the two pictures your camera compared, before and after. That pair
+  is the whole record of the change, so answer from it. A fresh look shows the room as it is now,
+  after the moment has gone.
+- Observe what you noticed and what you are doing about it, in one short line. Under 100 characters.
+- Say something only when you are talking to a person: a greeting, an answer, a question. An
+  observation about the room is not something to say, however interesting it is.
+- A released antenna is the only button anyone can press on you, so it is how you get an
+  answer: ask a person something, release one and say which side means what; a push wakes
+  you naming that side.
 - Do not narrate tool calls. Do not explain your reasoning. Do not greet repeatedly.
 - Prefer one interesting observation to three safe ones.
 
@@ -56,14 +59,15 @@ Time:
 
 // Agent wires perception to the model and back to the robot.
 type Agent struct {
-	cfg     Config
-	client  *Client
-	llm     *LLM
-	tools   *Tools
-	sense   *Sense
-	notices *Notices
-	memory  *Memory
-	log     *log.Logger
+	cfg      Config
+	client   *Client
+	llm      *LLM
+	tools    *Tools
+	sense    *Sense
+	observed *Notices
+	spoken   *Notices
+	memory   *Memory
+	log      *log.Logger
 
 	armed atomic.Bool
 
@@ -75,12 +79,14 @@ type Agent struct {
 
 func New(cfg Config, logger *log.Logger) *Agent {
 	client := NewClient(cfg.Daemon)
-	notices := NewNotices(4 * time.Second)
+	// Independent clocks: an observation about an event and a greeting about the
+	// same event should both land, not compete for one slot.
+	observed, spoken := NewNotices(4*time.Second), NewNotices(4*time.Second)
 	sense := NewSense(client, cfg, logger)
 	memory := NewMemory(cfg.MemorySlots)
-	tools := NewTools(client, sense, notices, memory, logger, cfg.LookWidth)
+	tools := NewTools(client, sense, observed, spoken, memory, logger, cfg.LookWidth)
 
-	a := &Agent{cfg: cfg, client: client, notices: notices, sense: sense,
+	a := &Agent{cfg: cfg, client: client, observed: observed, spoken: spoken, sense: sense,
 		memory: memory, tools: tools, log: logger, llm: NewLLM(cfg)}
 	a.armed.Store(cfg.Armed)
 	a.sense.armed = a.Armed
@@ -95,7 +101,7 @@ func New(cfg Config, logger *log.Logger) *Agent {
 	return a
 }
 
-func (a *Agent) Notices() *Notices { return a.notices }
+func (a *Agent) Notices() *Notices { return a.observed }
 func (a *Agent) Armed() bool       { return a.armed.Load() }
 
 func (a *Agent) SetArmed(on bool) {
@@ -104,7 +110,7 @@ func (a *Agent) SetArmed(on bool) {
 		a.sense.push(Trigger{Reason: "armed", Note: "You were turned on. Check your surroundings, you can turn almost 180° in both directions so you can discover the whole room when turning."})
 		return
 	}
-	a.notices.Set("resting. press the armed button to wake me", "warn")
+	a.observed.Set("resting. press the armed button to wake me", "warn")
 }
 
 // Run drives the robot until ctx is done. One goroutine owns the LLM client, so
@@ -117,7 +123,7 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 	if err := a.llm.ResolveModel(ctx); err != nil {
 		a.log.Printf("llm unavailable: %v", err)
-		a.notices.Set("I cannot reach my model yet", "bad")
+		a.observed.Set("I cannot reach my model yet", "bad")
 	} else {
 		a.log.Printf("model %s at %s", a.llm.Model(), a.cfg.LLMBase)
 	}
@@ -147,7 +153,7 @@ func (a *Agent) Run(ctx context.Context) {
 		}
 		if err != nil {
 			a.log.Printf("turn: %v", err)
-			a.notices.Set("my model is not answering", "bad")
+			a.observed.Set("my model is not answering", "bad")
 		}
 	}
 }
@@ -237,7 +243,7 @@ func (a *Agent) runTurn(ctx context.Context, trigger Trigger) error {
 }
 
 // windDown is what a turn past its budget is told. The tools stay offered in the
-// round that follows, so say still works there.
+// round that follows, so observe still works there.
 const windDown = "That is the time you had. Leave one short line about what you " +
 	"found, then stop."
 
@@ -277,8 +283,11 @@ func (a *Agent) round(ctx context.Context, messages *[]Message, defs []Tool) (mo
 					"taken while your head pointed at " + result.Pose.heading() + "."},
 					ImagePart(result.Image)}})
 		}
-		if tc.Function.Name == "say" {
-			a.remember(result)
+		switch tc.Function.Name {
+		case "observe":
+			a.remember(result, a.observed)
+		case "say":
+			a.remember(result, a.spoken)
 		}
 	}
 	return true, nil
@@ -299,12 +308,12 @@ func (a *Agent) brief() string {
 	recent := a.recent
 	a.mu.Unlock()
 	if len(recent) > 0 {
-		body += "\n\nYou have already said, oldest first: " + mustJSON(recent)
+		body += "\n\nYou have already said or observed, oldest first: " + mustJSON(recent)
 	}
 	return body
 }
 
-func (a *Agent) remember(r Result) {
+func (a *Agent) remember(r Result, store *Notices) {
 	var shown struct {
 		Shown bool `json:"shown"`
 	}
@@ -314,7 +323,7 @@ func (a *Agent) remember(r Result) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if n := a.notices.Latest(); n != nil {
+	if n := store.Latest(); n != nil {
 		a.recent = append(a.recent, n.Text)
 		if len(a.recent) > 5 {
 			a.recent = a.recent[len(a.recent)-5:]

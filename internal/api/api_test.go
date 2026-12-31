@@ -440,6 +440,51 @@ func TestHeadGotoStillMoving(t *testing.T) {
 	}
 }
 
+// A snapshot waits for a move in flight instead of answering with a blurred
+// frame or refusing; antennas delay it the same way.
+func TestSnapshotWaitsForMove(t *testing.T) {
+	f := &fake{
+		headPresent: [7]float64{0, 0.626547, -0.626543, 0.62654, -0.626536, 0.626537, -0.626539},
+		block:       make(chan struct{}),
+		started:     make(chan struct{}),
+	}
+	srv := newTestServerCfg(f, Config{Camera: cam.Config{Device: "/dev/does-not-exist"}})
+	defer srv.Close()
+
+	move := make(chan int, 1)
+	go func() {
+		code, _ := do(t, srv, "POST", "/head/goto", `{"z":0.02,"duration":2}`)
+		move <- code
+	}()
+	<-f.started
+
+	shot := make(chan int, 1)
+	go func() {
+		code, _ := do(t, srv, "GET", "/camera/snapshot", "")
+		shot <- code
+	}()
+	select {
+	case code := <-shot:
+		t.Fatalf("snapshot answered %d while the head was moving", code)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(f.block)
+	if code := <-move; code != 200 {
+		t.Fatalf("move after release: %d", code)
+	}
+	select {
+	case code := <-shot:
+		// The device does not exist, so the snapshot lands on its own error;
+		// what matters is that it ran only after the move released the lock.
+		if code != http.StatusConflict {
+			t.Fatalf("snapshot after move: %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot never ran after the move ended")
+	}
+}
+
 // TestBusy: a request arriving mid-move is refused immediately with the
 // current positions, and the running move still reports normally after.
 func TestBusy(t *testing.T) {

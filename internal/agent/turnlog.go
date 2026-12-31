@@ -105,7 +105,12 @@ func (t *TurnLog) message(m rawMessage, finish string, answer bool) {
 	case m.ToolCallID != "":
 		label = "tool result for " + html.EscapeString(m.ToolCallID)
 	}
-	t.writef("<details class=msg open><summary><span class=role>%s</span></summary>\n", label)
+	open := " open"
+	if m.Role == "system" {
+		open = ""
+	}
+	t.writef("<details class=msg%s><summary><span class=role>%s</span></summary>\n",
+		open, label)
 	if trace := m.trace(); trace != "" {
 		t.writef("<details class=think><summary>thinking &middot; %d characters</summary><pre>%s</pre></details>\n",
 			len(trace), html.EscapeString(trace))

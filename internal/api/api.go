@@ -196,6 +196,12 @@ func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if s.robot != nil {
+		// A move holds moveMu until the robot comes to rest, so waiting on it
+		// is what keeps a frame free of motion blur.
+		s.moveMu.Lock()
+		defer s.moveMu.Unlock()
+	}
 	s.camera.Snapshot(r.Context(), w, shot)
 }
 

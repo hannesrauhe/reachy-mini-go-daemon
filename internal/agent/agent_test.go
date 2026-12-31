@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -147,7 +148,7 @@ func daemonTools(t *testing.T, calls *[]daemonCall) *Tools {
 	}))
 	t.Cleanup(srv.Close)
 	return NewTools(NewClient(srv.URL), NewSense(nil, Config{}, testLogger()),
-		NewNotices(time.Minute), nil, testLogger(), 640)
+		NewNotices(time.Minute), NewNotices(time.Minute), nil, testLogger(), 640)
 }
 
 func TestAntennaSidesMoveIndependently(t *testing.T) {
@@ -195,6 +196,75 @@ func TestAntennaSidesMoveIndependently(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The bug this guards: the tool takes up-degrees but the daemon answers mirrored
+// motor radians, so asking +45 on the left and being told -34.9 read to the model
+// as an inverted sign. What it asks for and what it is told back must be one
+// number. The fake echoes the goal it was given, as the daemon's pose report does
+// once the antenna arrives.
+func TestAntennaReplyReadsBackTheAngleAskedFor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		fmt.Fprintf(w, `{"pose":{"left":%v,"right":%v}}`, body["left"], body["right"])
+	}))
+	t.Cleanup(srv.Close)
+	tools := NewTools(NewClient(srv.URL), NewSense(nil, Config{}, testLogger()),
+		NewNotices(time.Minute), NewNotices(time.Minute), nil, testLogger(), 640)
+
+	res, err := tools.Run(t.Context(), "antenna_pose",
+		map[string]any{"left_deg": 45.0, "right_deg": -30.0})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var out struct {
+		Antennas map[string]float64 `json:"antennas"`
+	}
+	if err := json.Unmarshal([]byte(res.Text), &out); err != nil {
+		t.Fatalf("reply is not json: %s", res.Text)
+	}
+	if got := out.Antennas["left_deg"]; abs(got-45) > 0.1 {
+		t.Errorf("asked 45, told %v", got)
+	}
+	if got := out.Antennas["right_deg"]; abs(got+30) > 0.1 {
+		t.Errorf("asked -30, told %v", got)
+	}
+}
+
+// get_state is the other place the model reads an antenna, so it has to speak the
+// same unit as the tool that moves it.
+func TestStateReportsAntennasInUpDegrees(t *testing.T) {
+	left, right := antennaLeftRad(45), antennaRightRad(45)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `[{"name":"left_antenna","present_rad":%v,"torque_on":true,"online":true},`+
+			`{"name":"right_antenna","present_rad":%v,"torque_on":true,"online":true}]`, left, right)
+	}))
+	t.Cleanup(srv.Close)
+	tools := NewTools(NewClient(srv.URL), NewSense(nil, Config{}, testLogger()),
+		NewNotices(time.Minute), NewNotices(time.Minute), nil, testLogger(), 640)
+
+	res, err := tools.Run(t.Context(), "get_state", nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var out struct {
+		Motors []struct {
+			Name string  `json:"name"`
+			Deg  float64 `json:"deg"`
+		} `json:"motors"`
+	}
+	if err := json.Unmarshal([]byte(res.Text), &out); err != nil {
+		t.Fatalf("state is not json: %s", res.Text)
+	}
+	if len(out.Motors) != 2 {
+		t.Fatalf("motors: %s", res.Text)
+	}
+	for _, m := range out.Motors {
+		if abs(m.Deg-45) > 0.1 {
+			t.Errorf("%s reads %v, want 45", m.Name, m.Deg)
+		}
 	}
 }
 
@@ -303,6 +373,77 @@ func TestNoticesPacesAndClamps(t *testing.T) {
 	n2.Set(long, "nonsense-tone")
 	if got := n2.Latest(); len(got.Text) > noticeMax || got.Tone != "ok" {
 		t.Errorf("got len %d tone %q, want a clamped length and a known tone", len(got.Text), got.Tone)
+	}
+}
+
+// The screen and the voice are the same slot type naming their events apart, so one
+// page can follow both at once.
+func TestStreamNamesItsEvent(t *testing.T) {
+	for _, event := range []string{"notice", "speech"} {
+		t.Run(event, func(t *testing.T) {
+			n := NewNotices(time.Minute)
+			if !n.Set("hello", "ok") {
+				t.Fatal("first message was refused")
+			}
+			srv := httptest.NewServer(n.Stream(event))
+			t.Cleanup(srv.Close)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatalf("request: %v", err)
+			}
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			defer res.Body.Close()
+
+			// The line a channel already holds arrives the moment a client connects.
+			r := bufio.NewReader(res.Body)
+			var got strings.Builder
+			for range 3 {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				got.WriteString(line)
+			}
+			if !strings.HasPrefix(got.String(), "event: "+event+"\n") {
+				t.Errorf("framing: %q", got.String())
+			}
+			if !strings.Contains(got.String(), "hello") {
+				t.Errorf("the held message did not arrive: %q", got.String())
+			}
+		})
+	}
+}
+
+// The screen and the voice are separate slots, so an observation and a greeting
+// about the same event both land, and one channel's pacing cannot silence the other.
+func TestObserveAndSayHaveTheirOwnPacing(t *testing.T) {
+	tools := NewTools(nil, nil, NewNotices(time.Minute), NewNotices(time.Minute),
+		nil, testLogger(), 640)
+	run := func(name string, args map[string]any) string {
+		res, err := tools.Run(t.Context(), name, args)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res.Text
+	}
+
+	if got := run("observe", map[string]any{"text": "someone in blue"}); !strings.Contains(got, `"shown":true`) {
+		t.Errorf("first observe: %s", got)
+	}
+	if got := run("say", map[string]any{"text": "hello there"}); !strings.Contains(got, `"shown":true`) {
+		t.Errorf("say blocked by the observation: %s", got)
+	}
+	if got := run("observe", map[string]any{"text": "again"}); !strings.Contains(got, `"shown":false`) {
+		t.Errorf("second observe inside the gap was shown: %s", got)
+	}
+	if got := run("say", map[string]any{"text": "and again"}); !strings.Contains(got, `"shown":false`) {
+		t.Errorf("second say inside the gap was shown: %s", got)
 	}
 }
 

@@ -130,7 +130,7 @@ func TestMemoryBriefCountsSlots(t *testing.T) {
 
 func TestClockReportsLocalTimeAndUptime(t *testing.T) {
 	tools := NewTools(NewClient("http://unused"), NewSense(NewClient("http://unused"), Config{}, testLogger()),
-		NewNotices(time.Second), NewMemory(3), testLogger(), 100)
+		NewNotices(time.Second), NewNotices(time.Second), NewMemory(3), testLogger(), 100)
 	res := decodeMap(t, tools.clock().Text)
 
 	local, _ := res["local"].(string)

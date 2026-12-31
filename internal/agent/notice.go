@@ -11,9 +11,9 @@ import (
 
 const noticeMax = 160
 
-// Notices is the robot's only voice: one line of text the web UI shows. It holds
-// the current message so a page opened later still says something, and paces
-// updates so a chatty model cannot strobe the screen.
+// Notices is one line of text the web UI shows, paced so a chatty model cannot
+// strobe the screen. It holds the current message so a page opened later still
+// says something. One instance per channel the robot has.
 type Notices struct {
 	mu      sync.Mutex
 	latest  *Notice
@@ -88,46 +88,48 @@ func (n *Notices) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"text": "", "tone": "ok"})
 }
 
-// StreamHTTP pushes every new message as one SSE data line until the client
+// Stream pushes every new message as one SSE event named event, until the client
 // leaves. The version is what makes each message arrive once: the change signal
 // is buffered, so a signal left over from before this client connected would
 // otherwise replay the current message a second time.
-func (n *Notices) StreamHTTP(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	seen := int64(-1)
-	send := func() {
-		latest, version := n.Snapshot()
-		if latest == nil || version == seen {
+func (n *Notices) Stream(event string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
-		seen = version
-		body, _ := json.Marshal(latest)
-		fmt.Fprintf(w, "event: notice\ndata: %s\n\n", body)
-		flusher.Flush()
-	}
-	send()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
 
-	ticker := time.NewTicker(20 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-n.changew:
-			send()
-		case <-ticker.C:
-			send()
-			fmt.Fprint(w, ":\n\n")
+		seen := int64(-1)
+		send := func() {
+			latest, version := n.Snapshot()
+			if latest == nil || version == seen {
+				return
+			}
+			seen = version
+			body, _ := json.Marshal(latest)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, body)
 			flusher.Flush()
+		}
+		send()
+
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-n.changew:
+				send()
+			case <-ticker.C:
+				send()
+				fmt.Fprint(w, ":\n\n")
+				flusher.Flush()
+			}
 		}
 	}
 }
