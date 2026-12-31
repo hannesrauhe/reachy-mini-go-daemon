@@ -12,13 +12,13 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/agent"
+	"github.com/hannesrauhe/goreachable/internal/agent"
 )
 
 func main() {
 	cfg, ok := agent.ConfigFromEnv()
 	if !ok {
-		log.SetPrefix("reachy-go-agent: ")
+		log.SetPrefix("goreachable-agent: ")
 		log.Fatal("LLM_BASE_URL is not set, so there is nothing to talk to. " +
 			"Unset AGENT in the entrypoint or point LLM_BASE_URL at an OpenAI-compatible endpoint.")
 	}

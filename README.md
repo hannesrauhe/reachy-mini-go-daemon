@@ -1,4 +1,4 @@
-# reachy-mini-go-daemon
+# goreachable
 
 > **Note:** this is an experimental **SHA-256** Git repository (GitHub public preview). Use a recent
 > Git (2.45+); older versions break some commands here — e.g. `git stash` fails on 2.43.
@@ -17,13 +17,16 @@ The  parts:
 
 ## Using it as a library
 
-The robot control is a self-contained Go library, independent of the daemon, camera and agent:
+The robot control lives in its own module, `github.com/hannesrauhe/goreachable/motors`,
+independent of the daemon, camera and agent:
 
-- `robot` — motor bus: open the serial port, move joints, read state (`robot.Open("/dev/ttyACM0")`)
-- `dxl` — low-level Dynamixel protocol master
-- `kin` — head Stewart-platform kinematics (IK/FK)
+- `motors/robot` — motor bus: open the serial port, move joints, read state (`robot.Open("/dev/ttyACM0")`)
+- `motors/dxl` — low-level Dynamixel protocol master
+- `motors/kin` — head Stewart-platform kinematics (IK/FK)
 
 ```go
+import "github.com/hannesrauhe/goreachable/motors/robot"
+
 r, err := robot.Open("/dev/ttyACM0")
 if err != nil {
 	panic(err)
@@ -58,11 +61,11 @@ reverse-proxies `/api/` to the daemon inside the container, so the UI needs no c
 Pass the robot's devices through at run time:
 
 ```sh
-docker build -t reachy-mini .
+docker build -t goreachable .
 docker run --rm -p 8080:80 \
   --device=/dev/ttyACM0 --device=/dev/video4 \
   -e CAMERA=/dev/video4 \
-  reachy-mini
+  goreachable
 ```
 
 Then open `http://localhost:8080/`. Configure the daemon with the environment variables `CAMERA`,
@@ -77,7 +80,7 @@ names an OpenAI-compatible endpoint:
 docker run --rm -p 8080:80 \
   --device=/dev/ttyACM0 --device=/dev/video4 -e CAMERA=/dev/video4 \
   -e LLM_BASE_URL=http://<llm-host>:<port>/v1 \
-  reachy-mini
+  goreachable
 ```
 
 Also read by the agent: `LLM_MODEL` (defaults to the endpoint's first model),

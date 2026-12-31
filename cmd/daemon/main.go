@@ -5,9 +5,9 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/api"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
+	"github.com/hannesrauhe/goreachable/internal/api"
+	"github.com/hannesrauhe/goreachable/internal/cam"
+	"github.com/hannesrauhe/goreachable/motors/robot"
 )
 
 func main() {

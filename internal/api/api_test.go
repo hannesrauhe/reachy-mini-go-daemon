@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/kin"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
+	"github.com/hannesrauhe/goreachable/internal/cam"
+	"github.com/hannesrauhe/goreachable/motors/kin"
+	"github.com/hannesrauhe/goreachable/motors/robot"
 )
 
 type fake struct {

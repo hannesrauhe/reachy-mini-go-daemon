@@ -1,7 +1,7 @@
 {
   "openapi": "3.0.3",
   "info": {
-    "title": "reachy-mini-go-daemon",
+    "title": "goreachable",
     "version": "0.1.0",
     "description": "Thin REST daemon for the Reachy Mini motor bus. Positions are absolute, in radians on the motor output shaft (0..2pi over 4096 ticks). Errors are plain text."
   },

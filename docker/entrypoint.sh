@@ -7,8 +7,8 @@ args=""
 [ "$NO_ROBOT" = "1" ] && args="$args -no-robot"
 [ -n "$DAEMON_ARGS" ] && args="$args $DAEMON_ARGS"
 
-echo "starting daemon: reachy-go-daemon$args"
-/usr/local/bin/reachy-go-daemon$args &
+echo "starting daemon: goreachable-daemon$args"
+/usr/local/bin/goreachable-daemon$args &
 
 # The agent only exists when it has a model to talk to. It is supervised so a
 # crash costs the assistant and not the robot: nginx stays the foreground process.
@@ -21,7 +21,7 @@ if [ -n "$LLM_BASE_URL" ]; then
 	echo "starting agent against $LLM_BASE_URL, turn logs in $AGENT_LOG_DIR"
 	(
 		while true; do
-			/usr/local/bin/reachy-go-agent && break
+			/usr/local/bin/goreachable-agent && break
 			sleep 5
 		done
 	) &

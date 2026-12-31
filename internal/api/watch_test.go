@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
+	"github.com/hannesrauhe/goreachable/motors/robot"
 )
 
 // watchFake answers Poll as well as the Actuator calls, and records who was
