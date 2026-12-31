@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/dxl"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/dxl"
 )
 
 // XL330 control-table registers (reference/rustypot/src/servo/dynamixel/xl330.rs).

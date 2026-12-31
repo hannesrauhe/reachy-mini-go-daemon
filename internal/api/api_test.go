@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/kin"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/kin"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
 )
 
 type fake struct {

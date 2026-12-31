@@ -3,7 +3,7 @@
 
 Mirrors reachy_mini/kinematics/analytical_kinematics.py exactly:
 add_branch(branch_position, inv(T_motor_world), 1 if solution else -1),
-IK pose has z += head_z_offset. Output feeds the Go test in internal/kin.
+IK pose has z += head_z_offset. Output feeds the Go test in kin.
 """
 import json
 import math

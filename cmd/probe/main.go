@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/dxl"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/dxl"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
 )
 
 func main() {

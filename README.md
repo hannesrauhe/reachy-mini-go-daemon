@@ -1,24 +1,44 @@
 # reachy-mini-go-daemon
 
-A small Go daemon that drives the head of a [Reachy Mini](https://pollen-robotics.com/reachy-mini/)
-over its motor bus, without the official Python stack. It talks DXL directly on the serial port and
-exposes a minimal JSON HTTP API to move the neck (pitch/yaw), wake the robot (`/home`) or fold it
-into its rest pose (`/sleep`), plus an MJPEG camera stream and snapshot served straight from a
-V4L2 device. The camera device is opened per request and released when the client leaves, so an
-external media server can still hold it while this daemon only moves motors. One stream at a time;
-while it runs, a snapshot answers from its newest frame instead of being refused. A snapshot can be
-resized and re-encoded with `?width=&height=&quality=`, which is what keeps a frame handed to an LLM
-small. A dependency-free Alpine.js control UI (arrow-key head control plus live camera) is included
-in `ui/`.
+The main goal of this repostiory is to provide a stand-alone program with minimal dependencies to
+control the [Reachy Mini Robot](https://pollen-robotics.com/reachy-mini/).
 
-## Running natively
+The  parts:
+1. A small go library that drives the robot over its motor bus, without the official Python stack.
+  It talks DXL directly on the serial port
+2. A minimal daemon that exposes the functions of the robot (motor and camera) via http
+3. A separate sloppy agent program that gives an LLM control over the robot
+  (Fun and completely optional, adds no new dependencies, can be skipped or even removed)
+
+...and a Dockerfile that packages all of this.
+
+## Using it as a library
+
+The robot control is a self-contained Go library, independent of the daemon, camera and agent:
+
+- `robot` — motor bus: open the serial port, move joints, read state (`robot.Open("/dev/ttyACM0")`)
+- `dxl` — low-level Dynamixel protocol master
+- `kin` — head Stewart-platform kinematics (IK/FK)
+
+```go
+r, err := robot.Open("/dev/ttyACM0")
+if err != nil {
+	panic(err)
+}
+defer r.Close()
+if err := r.MoveRad(10, 0.2, 20, 0); err != nil { // body yaw, 0.2 rad
+	panic(err)
+}
+```
+
+
+## Running the daemon natively
 
 Build and start the daemon — it needs the robot powered on and the official daemon stopped, since
 both compete for the serial port:
 
 ```sh
-go build -o reachy-go-daemon ./cmd/daemon
-./reachy-go-daemon -camera /dev/video4
+go run ./cmd/daemon -camera /dev/video4
 ```
 
 The API then listens on `:8080` (`-port` to change, `-serial` for a bus other than `/dev/ttyACM0`,
@@ -44,3 +64,25 @@ docker run --rm -p 8080:80 \
 
 Then open `http://localhost:8080/`. Configure the daemon with the environment variables `CAMERA`,
 `SERIAL` and `NO_ROBOT=1`, or pass any other flag through `DAEMON_ARGS`.
+
+### The agent in Docker
+
+The agent (an LLM that watches the robot and writes to the UI) starts only when `LLM_BASE_URL`
+names an OpenAI-compatible endpoint:
+
+```sh
+docker run --rm -p 8080:80 \
+  --device=/dev/ttyACM0 --device=/dev/video4 -e CAMERA=/dev/video4 \
+  -e LLM_BASE_URL=http://<llm-host>:<port>/v1 \
+  reachy-mini
+```
+
+Also read by the agent: `LLM_MODEL` (defaults to the endpoint's first model),
+`AGENT_ARMED=0` to start silent, `AGENT_DAEMON`, `AGENT_PORT`, `TZ` (the clock tool's
+zone), `AGENT_EXPLORE_AFTER_S` (room sweep, default 300, 0 off),
+`AGENT_MEMORY_SLOTS` (default 10), `AGENT_IDLE_AFTER_S`, `AGENT_TURN_BUDGET_S` (how long
+one turn may run before it is asked to wrap up, default 60), `AGENT_MAX_TOOL_CALLS`
+(rounds per turn, a runaway guard rather than a limit, default 24).
+
+Every model turn is written to `AGENT_LOG_DIR` (`/var/log/agent` in the container)
+as one HTML page plus the frames the model was shown, served at `http://localhost:8080/logs/`.

@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
 )
 
 // poller is the watcher's read path, kept out of Actuator so a bus-less daemon

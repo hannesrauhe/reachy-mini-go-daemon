@@ -7,7 +7,7 @@ import (
 
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/api"
 	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/cam"
-	"github.com/hannesrauhe/reachy-mini-go-daemon/internal/robot"
+	"github.com/hannesrauhe/reachy-mini-go-daemon/robot"
 )
 
 func main() {

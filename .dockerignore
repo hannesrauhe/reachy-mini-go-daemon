@@ -2,3 +2,6 @@
 reference/
 ui/.DS_Store
 Dockerfile
+agent-log
+reachy-go-daemon
+reachy-go-agent
