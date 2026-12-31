@@ -27,17 +27,18 @@ type Actuator interface {
 	SetTorque(id byte, on bool) error
 	PresentPosition(id byte) (int32, error)
 	MoveRad(id byte, rad float64, velocity, acceleration uint32) error
-	WaitSettled(id byte, goal, tol int32, timeout time.Duration) (int32, error)
+	WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error)
 	HeadPresent() ([7]float64, error)
 	HeadMoveInterp(q [7]float64, velocity, acceleration uint32, duration, step time.Duration) ([]robot.Nudge, error)
 	HeadResidual(q [7]float64) (int32, error)
 }
 
 type Server struct {
-	robot  Actuator
-	camera *cam.Camera
-	cfg    Config
-	watch  *watcher
+	robot   Actuator
+	camera  *cam.Camera
+	cfg     Config
+	watch   *watcher
+	speaker *Speaker
 	// moveMu is held for the full duration of a move, settle polling included.
 	moveMu sync.Mutex
 	// headGoal is the pose the last move was told to reach, the base
@@ -60,7 +61,7 @@ func New(r Actuator, cfg Config) *Server {
 		c = cam.New(cfg.Camera)
 	}
 	p, _ := r.(poller)
-	return &Server{robot: r, camera: c, cfg: cfg, watch: newWatcher(p)}
+	return &Server{robot: r, camera: c, cfg: cfg, watch: newWatcher(p), speaker: newSpeaker(cfg.TTS)}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -79,6 +80,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /head/moveby", s.handleHeadMoveBy)
 	mux.HandleFunc("POST /home", s.handleHome)
 	mux.HandleFunc("POST /sleep", s.handleSleep)
+	mux.HandleFunc("POST /say", s.handleSay)
+	mux.HandleFunc("POST /sound", s.handleSound)
+	mux.HandleFunc("GET /sound/enabled", s.handleToggle(s.speaker.SoundEnabled, s.speaker.setSound))
+	mux.HandleFunc("POST /sound/enabled", s.handleToggle(s.speaker.SoundEnabled, s.speaker.setSound))
 	if s.camera != nil {
 		mux.HandleFunc("GET /camera/stream", s.handleCameraStream)
 		mux.HandleFunc("GET /camera/snapshot", s.handleCameraSnapshot)
@@ -231,6 +236,7 @@ type Config struct {
 	SettleTolerance float64
 	SettleAllowance time.Duration
 	Camera          cam.Config
+	TTS             TTSConfig
 }
 
 func DefaultConfig() Config {
@@ -329,8 +335,8 @@ func (s *Server) moveSingle(w http.ResponseWriter, kind string, cmd map[byte]flo
 		s.watch.command(kind, goals, teff)
 	}
 	deadline := s.cfg.writeDeadline(teff)
-	for id, m := range moves {
-		_, err := s.robot.WaitSettled(id, m.goal, settleTol, deadline)
+	for id := range moves {
+		_, err := s.robot.WaitSettled(id, settleTol, deadline)
 		if errors.Is(err, robot.ErrNotSettled) {
 			http.Error(w, err.Error(), http.StatusGatewayTimeout)
 			return teff, false
@@ -763,12 +769,14 @@ func poseReport(pose kin.Mat4, torso float64) map[string]any {
 	return map[string]any{"pitch": p, "yaw": y, "torso": torso}
 }
 
-// Predefined poses, matching the official daemon's constants. Sleep is a limp
-// resting pose rather than an IK solution, so its joints are copied verbatim;
-// home is the neutral IK solution and is computed. Antennas are [right, left].
+// Predefined poses. Sleep's legs are the measured limp rest pose rather than
+// the official daemon's: holding that pose costs almost no torque, so cutting
+// torque no longer lets the head drop the few degrees the preloaded official
+// pose sprang back by. Home is the neutral IK solution and is computed.
+// Antennas are [right, left].
 var (
-	sleepJoints   = [7]float64{0, -0.9848156658225817, 1.2624661884298831, -0.24390294527381684, 0.20555342557667577, -1.2363885150358267, 1.0032234352772091}
-	sleepAntennas = [2]float64{-3.05, 3.05}
+	sleepJoints   = [7]float64{0, -0.8038, 1.2011, -0.3805, 0.336, -1.1697, 0.7271}
+	sleepAntennas = [2]float64{-2.9, 2.9}
 	homeAntennas  = [2]float64{-0.1745, 0.1745}
 )
 
@@ -965,8 +973,8 @@ func (s *Server) parkAntennas(kind string, rad [2]float64, dur time.Duration) (s
 	}
 	deadline := s.cfg.writeDeadline(teff)
 	late := ""
-	for i, id := range ids {
-		_, err := s.robot.WaitSettled(id, robot.RadToTicks(rad[i]), settleTol, deadline)
+	for _, id := range ids {
+		_, err := s.robot.WaitSettled(id, settleTol, deadline)
 		switch {
 		case errors.Is(err, robot.ErrNotSettled):
 			if late == "" {

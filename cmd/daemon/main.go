@@ -4,6 +4,7 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/hannesrauhe/goreachable/internal/api"
 	"github.com/hannesrauhe/goreachable/internal/cam"
@@ -22,6 +23,12 @@ func main() {
 	poseDuration := flag.Duration("duration", def.DefaultDuration, "move duration when a request omits one")
 	tolerance := flag.Float64("settle-tolerance", def.SettleTolerance, "multiplier on a move's expected travel time")
 	settleAllowance := flag.Duration("settle-allowance", def.SettleAllowance, "time allowed for a motor to come to rest after arriving")
+	synthCmd := flag.String("tts-cmd", "piper", "synthesiser command: text on stdin, audio on stdout. Empty disables /say")
+	ttsModel := flag.String("tts-model", "", "voice model handed to the synthesiser as --model")
+	ttsRaw := flag.Bool("tts-raw", false, "the synthesiser writes raw s16le mono PCM, which gets a WAV header")
+	ttsRate := flag.Int("tts-rate", 22050, "sample rate of raw synthesiser output")
+	playCmd := flag.String("play-cmd", "aplay -q", "player command: audio on stdin. Empty disables playback")
+	soundOn := flag.Bool("sound-enabled", true, "start with the robot able to make sound")
 	flag.Parse()
 
 	cfg := api.Config{
@@ -31,6 +38,14 @@ func main() {
 		SettleTolerance: *tolerance,
 		SettleAllowance: *settleAllowance,
 		Camera:          cam.Config{Device: *camera},
+		TTS: api.TTSConfig{
+			SynthCmd:  strings.Fields(*synthCmd),
+			Model:     *ttsModel,
+			SynthRaw:  *ttsRaw,
+			Rate:      *ttsRate,
+			PlayerCmd: strings.Fields(*playCmd),
+			SoundOn:   *soundOn,
+		},
 	}
 
 	var r *robot.Robot

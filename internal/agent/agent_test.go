@@ -113,7 +113,7 @@ func TestAntennaAnglesMatchTheUINamedPoses(t *testing.T) {
 		right, left float64
 	}{
 		{"up", 0, -0.1745, 0.1745},
-		{"droop", droopDeg, -3.05, 3.05},
+		{"droop", droopDeg, -2.9, 2.9},
 		{"waggle", 44, 0.5931, -0.5931},
 	}
 	for _, tc := range tests {

@@ -63,7 +63,7 @@ Pass the robot's devices through at run time:
 ```sh
 docker build -t goreachable .
 docker run --rm -p 8080:80 \
-  --device=/dev/ttyACM0 --device=/dev/video4 \
+  --device=/dev/ttyACM0 --device=/dev/video4 --device=/dev/snd \
   -e CAMERA=/dev/video4 \
   goreachable
 ```

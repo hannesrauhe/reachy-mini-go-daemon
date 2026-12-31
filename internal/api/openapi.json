@@ -318,6 +318,54 @@
           "500": { "$ref": "#/components/responses/MotorError" }
         }
       }
+    },
+    "/say": {
+      "post": {
+        "summary": "Speak text out loud on this machine",
+        "description": "Synthesises the text with the configured voice (piper by default) and plays it through the local audio device. The request blocks until the sentence has finished playing. While /sound/enabled is off this answers 204 without making a sound, so a caller never has to check first. Answers 500 when the daemon runs without a synthesiser (-tts-cmd empty).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string", "example": "Hello there." } } }
+            }
+          }
+        },
+        "responses": {
+          "204": { "description": "Spoken, or skipped because speech is disabled" },
+          "400": { "description": "Malformed body or empty text" },
+          "500": { "description": "Synthesiser or player failed; plain text names the command" }
+        }
+      }
+    },
+    "/sound": {
+      "post": {
+        "summary": "Play an audio file out loud on this machine",
+        "description": "The request body is the audio file itself, piped straight to the player (aplay by default, so WAV plays best). The request blocks until playback finishes. While /sound/enabled is off the body is read and dropped with 204. At most 20 MB.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+        },
+        "responses": {
+          "204": { "description": "Played, or skipped because sound is disabled" },
+          "413": { "description": "File larger than 20 MB" },
+          "500": { "description": "Player failed; plain text names the command" }
+        }
+      }
+    },
+    "/sound/enabled": {
+      "get": {
+        "summary": "Whether the robot makes sound at all",
+        "responses": { "200": { "description": "Current state", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Toggle" } } } } }
+      },
+      "post": {
+        "summary": "Turn all sound on or off, speech and sound files alike",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Toggle" } } }
+        },
+        "responses": { "200": { "description": "The state now in effect", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Toggle" } } } }, "400": { "description": "Malformed body" } }
+      }
     }
   },
   "components": {
@@ -340,6 +388,11 @@
       "CaptureHeight": { "name": "capture_height", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1080 }, "description": "Capture mode height for a fresh snapshot. Must be a mode the device advertises. Ignored while a stream owns the device." }
     },
     "schemas": {
+      "Toggle": {
+        "type": "object",
+        "required": ["on"],
+        "properties": { "on": { "type": "boolean" } }
+      },
       "HeadMoveResultBody": {
         "type": "object",
         "properties": {

@@ -67,10 +67,23 @@ type regBus interface {
 	WriteU32(id byte, reg uint16, v uint32) error
 }
 
+// Angle range a motor may be commanded into, narrower than the firmware's
+// where the hardware binds before it.
+type angleLimit struct{ min, max float64 }
+
+// Measured on the real robot: the right antenna jams on its housing around
+// tick 55 (-3.045 rad), where the servo stalls and holds current against the
+// stop. The pair is limited symmetrically so the folded pose stays mirrored.
+var defaultLimits = map[byte]angleLimit{
+	17: {-2.9, math.Pi}, // right_antenna
+	18: {-math.Pi, 2.9}, // left_antenna
+}
+
 // Robot owns the serial bus; all methods are safe for concurrent use.
 type Robot struct {
-	mu  sync.Mutex
-	bus regBus
+	mu     sync.Mutex
+	bus    regBus
+	limits map[byte]angleLimit
 }
 
 func Open(path string) (*Robot, error) {
@@ -78,10 +91,41 @@ func Open(path string) (*Robot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Robot{bus: bus}, nil
+	return openBus(bus), nil
 }
 
-func openBus(b regBus) *Robot { return &Robot{bus: b} }
+func openBus(b regBus) *Robot {
+	limits := make(map[byte]angleLimit, len(defaultLimits))
+	for id, l := range defaultLimits {
+		limits[id] = l
+	}
+	return &Robot{bus: b, limits: limits}
+}
+
+// Limit reports the angle range id is commanded in.
+func (r *Robot) Limit(id byte) (min, max float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l, ok := r.limits[id]
+	if !ok {
+		return -math.Pi, math.Pi
+	}
+	return l.min, l.max
+}
+
+// SetLimit overrides the commanded range of one motor. Only worth doing after
+// checking that the hardware can actually hold it there; the firmware limit
+// still applies on top.
+func (r *Robot) SetLimit(id byte, min, max float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.limits[id] = angleLimit{min, max}
+}
+
+func (r *Robot) clampRad(id byte, rad float64) float64 {
+	min, max := r.Limit(id)
+	return math.Max(min, math.Min(max, rad))
+}
 
 func (r *Robot) Close() error { return r.bus.Close() }
 
@@ -170,8 +214,8 @@ func (r *Robot) GoalTicks(id byte) (int32, error) {
 
 // MoveRad moves one motor to an absolute angle, first syncing goal to present
 // so enabling torque cannot make it jump. Velocity/acceleration are profile caps.
-// A limp motor can be pushed outside the firmware range; sync and goal are
-// clamped into it, the measurement never is.
+// The angle is served as close as the motor's limits allow. A limp motor can be
+// pushed outside them; sync and goal are clamped in, the measurement never is.
 func (r *Robot) MoveRad(id byte, rad float64, velocity, acceleration uint32) error {
 	if err := r.SetProfile(id, velocity, acceleration); err != nil {
 		return err
@@ -190,7 +234,7 @@ func (r *Robot) MoveRad(id byte, rad float64, velocity, acceleration uint32) err
 	if err := r.SetTorque(id, true); err != nil {
 		return err
 	}
-	return r.GotoTicks(id, clampTicks(RadToTicks(rad), min, max))
+	return r.GotoTicks(id, clampTicks(RadToTicks(r.clampRad(id, rad)), min, max))
 }
 
 // State is one motor's report for the REST API.
@@ -240,8 +284,14 @@ func (r *Robot) Scan() []State {
 // ErrNotSettled reports a move that did not reach its goal within the timeout.
 var ErrNotSettled = errors.New("robot: move did not settle")
 
-// WaitSettled polls until present position is within tol ticks of goal.
-func (r *Robot) WaitSettled(id byte, goal, tol int32, timeout time.Duration) (int32, error) {
+// WaitSettled polls until present position is within tol ticks of the goal the
+// servo holds, which is where a limited move actually ends up rather than where
+// it was asked to go.
+func (r *Robot) WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error) {
+	goal, err := r.GoalTicks(id)
+	if err != nil {
+		return 0, err
+	}
 	deadline := time.Now().Add(timeout)
 	var now int32
 	for {

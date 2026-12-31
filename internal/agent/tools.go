@@ -11,12 +11,12 @@ import (
 )
 
 // Antenna geometry, solved from the daemon's own poses rather than guessed: home
-// is (right -0.1745, left +0.1745) and sleep (right -3.05, left +3.05), each one
+// is (right -0.1745, left +0.1745) and sleep (right -2.9, left +2.9), each one
 // shared deflection, so the pair is mounted mirrored. Positive d means up.
 const (
 	homeRightRad = -0.1745
 	homeLeftRad  = +0.1745
-	droopDeg     = -164.7 // both antennas folded, as /sleep leaves them
+	droopDeg     = -156.2 // both antennas folded, as /sleep leaves them
 )
 
 func antennaLeftRad(upDeg float64) float64 {
@@ -88,10 +88,10 @@ func (t *Tools) Defs() []Tool {
 		},
 		{
 			Name: "say",
-			Description: "Say one sentence out loud to the person in front of you. Address them " +
-				"directly: greet them, answer them, ask them for something. What you notice about the " +
+			Description: "Say one sentence out loud to the person in front of you, in your own " +
+				"voice. Address them directly: greet them, answer them, ask them for something. What you notice about the " +
 				"room belongs in observe instead. The line also appears on the screen, so do not " +
-				"observe it a second time. A person can turn the sound off, which still shows it. " +
+				"observe it a second time. The sound can be switched off, which still shows it. " +
 				"One sentence, under 100 characters.",
 			Params: obj(map[string]any{
 				"text": str("What to say, in the second person. Short."),
@@ -193,7 +193,7 @@ func (t *Tools) Run(ctx context.Context, name string, args map[string]any) (Resu
 	case "observe":
 		return t.observe(args), nil
 	case "say":
-		return t.say(args), nil
+		return t.say(ctx, args), nil
 	case "look":
 		return t.look(ctx)
 	case "move_head":
@@ -237,8 +237,13 @@ func (t *Tools) observe(args map[string]any) Result {
 	return shown(t.observed.Set(text, tone))
 }
 
-func (t *Tools) say(args map[string]any) Result {
+func (t *Tools) say(ctx context.Context, args map[string]any) Result {
 	text, _ := args["text"].(string)
+	if t.client != nil {
+		if err := t.client.Say(ctx, text); err != nil {
+			t.log.Printf("say: %v", err)
+		}
+	}
 	return shown(t.spoken.Set(text, "ok"))
 }
 

@@ -90,9 +90,9 @@
     <button @click="toggleArmed()" :class="{ off: !armed }" x-show="agentReachable"
             x-text="armed ? 'agent: on' : 'agent: off'"
             title="let the model watch and move the robot"></button>
-    <button @click="toggleSound()" :class="{ off: !soundOn }" x-show="agentReachable"
+    <button @click="toggleSound()" :class="{ off: !soundOn }"
             x-text="soundOn ? 'sound: on' : 'sound: off'"
-            title="let the robot speak out loud"></button>
+            title="let the robot speak out loud through its own speakers"></button>
   </div>
 
   <div class="row">
@@ -174,7 +174,7 @@ document.addEventListener('alpine:init', () => {
     antPoses: {
       up:     { right: -0.1745, left:  0.1745 },
       waggle: { right:  0.6,    left: -0.6    },
-      droop:  { right: -3.05,   left:  3.05   },
+      droop:  { right: -2.9,    left:  2.9    },
     },
     antDuration: 1,
     antennaPose: { left: null, right: null },
@@ -196,9 +196,7 @@ document.addEventListener('alpine:init', () => {
     observed: '',
     observedTone: 'ok',
     said: '',
-    // Off until clicked: a page that spoke on its own would be muted by the
-    // browser anyway, and surprising the room is worse than staying quiet.
-    soundOn: false,
+    soundOn: true,
     memory: { slots: [], max: 0 },
 
     pose: { pitch: 0, yaw: 0, torso: 0 },
@@ -217,7 +215,15 @@ document.addEventListener('alpine:init', () => {
       window.addEventListener('keydown', (e) => this.onKey(e))
       this.openWatch()
       this.openAgent()
+      this.pollSound()
       setInterval(() => this.pollMemory(), 5000)
+    },
+
+    pollSound() {
+      fetch(this.base + '/sound/enabled')
+        .then((r) => r.json())
+        .then((s) => { this.soundOn = s.on })
+        .catch(() => {})
     },
 
     async pollMemory() {
@@ -318,7 +324,7 @@ document.addEventListener('alpine:init', () => {
         this.openStream('/notice', 'notice', (n) => {
           if (n.text) { this.observed = n.text; this.observedTone = n.tone || 'ok' }
         }),
-        this.openStream('/speech', 'speech', (n, replay) => this.speak(n, replay)),
+        this.openStream('/speech', 'speech', (n) => this.speak(n)),
       ]
       fetch(this.agentBase + '/arm')
         .then((r) => (r.ok ? r.json() : null))
@@ -353,20 +359,18 @@ document.addEventListener('alpine:init', () => {
     },
 
     // The line shows either way: it is the robot talking to the room, and the
-    // sound being off should not hide what it meant.
-    speak(n, replay) {
-      if (!n.text) return
-      this.said = n.text
-      if (!this.soundOn || replay || !window.speechSynthesis) return
-      window.speechSynthesis.cancel()
-      window.speechSynthesis.speak(new SpeechSynthesisUtterance(n.text))
+    // sound being off should not hide what it meant. The daemon does the
+    // speaking itself; this page only displays the line.
+    speak(n) {
+      if (n.text) this.said = n.text
     },
 
-    toggleSound() {
-      this.soundOn = !this.soundOn
-      // The browser only lets a page speak once a person has touched it, so this
-      // click is also what unlocks the voice.
-      window.speechSynthesis?.cancel()
+    async toggleSound() {
+      try {
+        const res = await this.post('/sound/enabled', { on: !this.soundOn })
+        const data = await res.json()
+        if (res.ok) this.soundOn = data.on
+      } catch (err) { this.fail(err) }
     },
 
     async toggleArmed() {

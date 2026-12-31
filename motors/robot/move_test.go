@@ -43,7 +43,7 @@ func TestSafeAntennaWiggle(t *testing.T) {
 			t.Errorf("return: %v", err)
 			return
 		}
-		back, _ := r.WaitSettled(antenna, start, 20, 5*time.Second)
+		back, _ := r.WaitSettled(antenna, 20, 5*time.Second)
 		t.Logf("antenna back at %d ticks (%.3f rad)", back, TicksToRad(back))
 	}()
 
@@ -53,7 +53,7 @@ func TestSafeAntennaWiggle(t *testing.T) {
 		t.Fatalf("move: %v", err)
 	}
 
-	now, err := r.WaitSettled(antenna, goal, 20, 5*time.Second)
+	now, err := r.WaitSettled(antenna, 20, 5*time.Second)
 	t.Logf("antenna settled at %d ticks (%.3f rad), goal %d, err %v", now, TicksToRad(now), goal, err)
 
 	moved := float64(now-start) * 2 * math.Pi / TicksPerRev

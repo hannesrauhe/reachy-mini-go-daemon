@@ -2,6 +2,7 @@ package robot
 
 import (
 	"fmt"
+	"math"
 	"testing"
 )
 
@@ -94,11 +95,38 @@ func TestMoveRadClampsCommandedGoal(t *testing.T) {
 	bus := &fakeBus{min: 0, max: 4095, present: 2048}
 	r := openBus(bus)
 
-	if err := r.MoveRad(18, TicksToRad(6000), 20, 0); err != nil {
+	if err := r.MoveRad(10, TicksToRad(6000), 20, 0); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	if len(bus.goals) != 2 || bus.goals[1] != 4095 {
 		t.Fatalf("goals %v, want final 4095", bus.goals)
+	}
+}
+
+// An antenna goal past the limit is served at the limit, not at the stop.
+func TestMoveRadClampsAntennaToLimit(t *testing.T) {
+	bus := &fakeBus{min: 0, max: 4095, present: 2048}
+	r := openBus(bus)
+
+	if err := r.MoveRad(17, -3.05, 20, 0); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if want := RadToTicks(-2.9); len(bus.goals) != 2 || bus.goals[1] != want {
+		t.Fatalf("goals %v, want final %d", bus.goals, want)
+	}
+}
+
+// SetLimit lets a caller trade protection for reach, up to the firmware limit.
+func TestSetLimitWidensRange(t *testing.T) {
+	bus := &fakeBus{min: 0, max: 4095, present: 2048}
+	r := openBus(bus)
+
+	r.SetLimit(17, -math.Pi, math.Pi)
+	if err := r.MoveRad(17, -3.05, 20, 0); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if want := RadToTicks(-3.05); len(bus.goals) != 2 || bus.goals[1] != want {
+		t.Fatalf("goals %v, want final %d", bus.goals, want)
 	}
 }
 

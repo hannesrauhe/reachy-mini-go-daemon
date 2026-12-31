@@ -68,6 +68,20 @@ func (c *Client) Post(ctx context.Context, path string, body any) (Reply, error)
 	return c.do(req)
 }
 
+// Say makes the daemon speak through its own speakers. It blocks until the
+// sentence has finished playing, so the timeout has to outlast a long one.
+func (c *Client) Say(ctx context.Context, text string) error {
+	reply, err := c.Post(ctx, "/say", map[string]string{"text": text})
+	if err != nil {
+		return err
+	}
+	// 204 covers both a spoken sentence and one skipped because speech is off.
+	if reply.Status != 200 && reply.Status != 204 {
+		return fmt.Errorf("say %d: %s", reply.Status, strings.TrimSpace(string(reply.Raw)))
+	}
+	return nil
+}
+
 func (c *Client) do(req *http.Request) (Reply, error) {
 	res, err := c.http.Do(req)
 	if err != nil {

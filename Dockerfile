@@ -10,9 +10,20 @@ ENV CGO_ENABLED=0
 RUN go build -trimpath -ldflags="-s -w" -o /out/goreachable-daemon ./cmd/daemon \
  && go build -trimpath -ldflags="-s -w" -o /out/goreachable-agent ./cmd/agent
 
-FROM nginx:1.27-alpine
-# The agent's clock tool reports local time, which needs the zone database.
-RUN apk add --no-cache tzdata
+# Debian, not alpine: piper-tts ships glibc wheels and will not install on musl.
+FROM nginx:1.27
+# tzdata: the agent's clock tool reports local time. alsa-utils: aplay, the
+# default player for /say and /sound.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tzdata alsa-utils python3 python3-venv \
+ && rm -rf /var/lib/apt/lists/*
+
+# The voice lives in a venv so pip never touches the system Python.
+# Override the baked voice at build time with --build-arg PIPER_VOICE=<name>.
+ARG PIPER_VOICE=en_US-lessac-medium
+RUN python3 -m venv /opt/piper \
+ && /opt/piper/bin/pip install --no-cache-dir piper-tts \
+ && /opt/piper/bin/python -m piper_tts.download_voices "$PIPER_VOICE" --data-dir /opt/piper/voices
 COPY --from=build /out/goreachable-daemon /usr/local/bin/goreachable-daemon
 COPY --from=build /out/goreachable-agent /usr/local/bin/goreachable-agent
 COPY ui/ /usr/share/nginx/html/

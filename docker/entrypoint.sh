@@ -1,14 +1,42 @@
 #!/bin/sh
 set -e
 
-args=""
-[ -n "$CAMERA" ] && args="$args -camera $CAMERA"
-[ -n "$SERIAL" ] && args="$args -serial $SERIAL"
-[ "$NO_ROBOT" = "1" ] && args="$args -no-robot"
-[ -n "$DAEMON_ARGS" ] && args="$args $DAEMON_ARGS"
+# The daemon's arguments go through "$@": a flag value can hold spaces
+# (a whole command line for -tts-cmd) and must survive as one word.
+set --
+[ -n "$CAMERA" ] && set -- "$@" -camera "$CAMERA"
+[ -n "$SERIAL" ] && set -- "$@" -serial "$SERIAL"
+[ "$NO_ROBOT" = "1" ] && set -- "$@" -no-robot
 
-echo "starting daemon: goreachable-daemon$args"
-/usr/local/bin/goreachable-daemon$args &
+# The voice: piper streams raw PCM, aplay plays it. TTS=0 skips the wiring
+# entirely, leaving /say to answer that no synthesiser is configured.
+if [ "$TTS" != "0" ] && [ -x /opt/piper/bin/python ]; then
+	model=${TTS_MODEL:-$(ls /opt/piper/voices/*.onnx 2>/dev/null | head -1)}
+	if [ -n "$model" ]; then
+		# aplay's "default" is dmix on card 0, which is usually HDMI with no
+		# playback device behind it. Pick the first card that has one.
+		aplay_dev=""
+		if [ -n "$AUDIO_DEVICE" ]; then
+			aplay_dev=" -D $AUDIO_DEVICE"
+		else
+			for d in /dev/snd/pcmC*D0p; do
+				[ -e "$d" ] || continue
+				c=${d#/dev/snd/pcmC}; c=${c%p}
+				aplay_dev=" -D plughw:${c%D*},${c#*D}"
+				break
+			done
+		fi
+		set -- "$@" \
+			-tts-cmd "/opt/piper/bin/python -m piper_tts --output-raw" \
+			-tts-model "$model" -tts-raw -tts-rate "${TTS_RATE:-22050}" \
+			-play-cmd "aplay -q$aplay_dev"
+	fi
+fi
+[ "$SOUND_ENABLED" = "0" ] && set -- "$@" -sound-enabled=false
+[ -n "$DAEMON_ARGS" ] && set -- "$@" $DAEMON_ARGS
+
+echo "starting daemon: goreachable-daemon $*"
+/usr/local/bin/goreachable-daemon "$@" &
 
 # The agent only exists when it has a model to talk to. It is supervised so a
 # crash costs the assistant and not the robot: nginx stays the foreground process.

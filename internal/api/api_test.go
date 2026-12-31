@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +91,7 @@ func (f *fake) MoveRad(id byte, rad float64, velocity, acceleration uint32) erro
 	return nil
 }
 
-func (f *fake) WaitSettled(id byte, goal, tol int32, timeout time.Duration) (int32, error) {
+func (f *fake) WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error) {
 	return f.settledAt, nil
 }
 
@@ -131,6 +132,63 @@ func TestHealth(t *testing.T) {
 	defer srv.Close()
 	if code, _ := do(t, srv, "GET", "/health", ""); code != 200 {
 		t.Fatalf("health: %d", code)
+	}
+}
+
+func TestSaySound(t *testing.T) {
+	dir := t.TempDir()
+	out := dir + "/out"
+	cfg := DefaultConfig()
+	cfg.TTS = TTSConfig{
+		SynthCmd:  []string{"cat"},
+		PlayerCmd: []string{"sh", "-c", "cat > " + out},
+		SoundOn:   true,
+	}
+	srv := newTestServerCfg(&fake{}, cfg)
+	defer srv.Close()
+
+	code, body := do(t, srv, "GET", "/sound/enabled", "")
+	if code != 200 || !strings.Contains(body, `"on":true`) {
+		t.Fatalf("sound enabled: %d %s", code, body)
+	}
+	if code, _ := do(t, srv, "POST", "/say", `{"text":"hello"}`); code != 204 {
+		t.Fatalf("say: %d", code)
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "hello" {
+		t.Fatalf("say did not reach the player: %q %v", b, err)
+	}
+	if code, _ := do(t, srv, "POST", "/say", `{"text":""}`); code != 400 {
+		t.Fatalf("empty say: %d", code)
+	}
+
+	code, body = do(t, srv, "POST", "/sound/enabled", `{"on":false}`)
+	if code != 200 || !strings.Contains(body, `"on":false`) {
+		t.Fatalf("sound toggle: %d %s", code, body)
+	}
+	if code, _ := do(t, srv, "POST", "/sound", "RIFFfakewav"); code != 204 {
+		t.Fatalf("disabled sound: %d", code)
+	}
+	if code, _ := do(t, srv, "POST", "/say", `{"text":"hello again"}`); code != 204 {
+		t.Fatalf("disabled say: %d", code)
+	}
+	if b, err := os.ReadFile(out); err == nil && string(b) != "hello" {
+		t.Fatal("a muted endpoint still reached the player")
+	}
+	os.Remove(out)
+	if code, _ := do(t, srv, "POST", "/sound/enabled", `{"on":true}`); code != 200 {
+		t.Fatalf("sound on: %d", code)
+	}
+	if code, _ := do(t, srv, "POST", "/sound", "RIFFfakewav"); code != 204 {
+		t.Fatalf("sound: %d", code)
+	}
+	fileEq(t, out, "RIFFfakewav")
+}
+
+func fileEq(t *testing.T, path, want string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != want {
+		t.Fatalf("%s = %q, %v; want %q", path, b, err, want)
 	}
 }
 
@@ -796,7 +854,7 @@ func TestSleep(t *testing.T) {
 		t.Fatalf("sleep should route via home: %v", f.headMoved)
 	}
 	final := f.headMoved[1]
-	if math.Abs(final[1]+0.9848) > 1e-3 || math.Abs(final[6]-1.0032) > 1e-3 {
+	if math.Abs(final[1]+0.8038) > 1e-3 || math.Abs(final[6]-0.7271) > 1e-3 {
 		t.Fatalf("final move should be the sleep pose: %v", final)
 	}
 	if f.headInterp != 2*time.Second {
