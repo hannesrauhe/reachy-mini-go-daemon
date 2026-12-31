@@ -155,7 +155,8 @@ func (s *Sense) explore(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.push(Trigger{Reason: "explore", Note: "look around the room you are in"})
+			s.push(Trigger{Reason: "explore", Note: "look around the room you are in: turn your " +
+				"head across it, look at what changed, remember what you learn"})
 		}
 	}
 }

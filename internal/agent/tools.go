@@ -89,7 +89,7 @@ func (t *Tools) Defs() []Tool {
 		{
 			Name: "say",
 			Description: "Say one sentence out loud to the person in front of you, in your own " +
-				"voice. Address them directly: greet them, answer them, ask them for something. What you notice about the " +
+				"voice. Address them directly: greet them, answer them. What you notice about the " +
 				"room belongs in observe instead. The line also appears on the screen, so do not " +
 				"observe it a second time. The sound can be switched off, which still shows it. " +
 				"One sentence, under 100 characters.",
@@ -130,10 +130,11 @@ func (t *Tools) Defs() []Tool {
 		},
 		{
 			Name: "antenna_torque",
-			Description: "Switch the holding power of an antenna on or off. Off leaves it limp, so a " +
-				"person can push it and you are told when they do; it also stops holding itself up " +
-				"and stays wherever it is left. On makes it movable again. Moving an antenna powers " +
-				"it, whatever you set here.",
+			Description: "Switch the holding power of an antenna on or off. Only a limp " +
+				"antenna feels being touched: off lets a person push it and you are told " +
+				"when they do, and it stays wherever it is left instead of holding itself " +
+				"up. On makes it movable again and it stops feeling pushes. Moving an " +
+				"antenna powers it, whatever you set here.",
 			Params: obj(map[string]any{
 				"left":  boolean("True holds its position, false releases it."),
 				"right": boolean("True holds its position, false releases it."),
@@ -154,8 +155,9 @@ func (t *Tools) Defs() []Tool {
 			Name: "remember",
 			Description: "Write one short fact into a memory slot, overwriting whatever was there. " +
 				"Slot numbers never change, so writing over one is how you correct it. Pass empty " +
-				"fact to clear a slot. Each write is stamped with the time and the direction your " +
-				"head was pointing.",
+				"fact to clear a slot. Keep what is worth remembering: who people are, where things " +
+				"are, what you concluded. Not what you could simply look at again. Each write is " +
+				"stamped with the time and the direction your head was pointing.",
 			Params: obj(map[string]any{
 				"slot": map[string]any{"type": "integer",
 					"description": "Which slot to write, counted from 1. Any slot you were given, or a free one."},
