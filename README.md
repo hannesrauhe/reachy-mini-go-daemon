@@ -1,5 +1,8 @@
 # reachy-mini-go-daemon
 
+> **Note:** this is an experimental **SHA-256** Git repository (GitHub public preview). Use a recent
+> Git (2.45+); older versions break some commands here — e.g. `git stash` fails on 2.43.
+
 The main goal of this repostiory is to provide a stand-alone program with minimal dependencies to
 control the [Reachy Mini Robot](https://pollen-robotics.com/reachy-mini/).
 
