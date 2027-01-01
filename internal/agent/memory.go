@@ -9,22 +9,21 @@ import (
 
 // factMax keeps one fact to about a line, so a full memory cannot crowd out the
 // picture the model asked for.
-const factMax = 120
+const factMax = 200
 
 // Fact is one memory. The angles are where the head pointed when it was stored:
 // the camera rides the head, so that is the only position a memory can have.
 type Fact struct {
-	Text  string    `json:"text"`
-	At    time.Time `json:"at"`
-	Pitch float64   `json:"pitch_deg"`
-	Yaw   float64   `json:"yaw_deg"`
-	Torso float64   `json:"torso_deg"`
+	Text    string    `json:"text"`
+	At      time.Time `json:"at"`
+	Pitch   float64   `json:"pitch_deg"`
+	Heading float64   `json:"heading_deg"`
 }
 
-// heading is how the model is told where the head pointed: the same three angles
+// heading is how the model is told where the head pointed: the same two angles
 // a move reports back, so both read alike.
 func (f Fact) heading() string {
-	return fmt.Sprintf("pitch %.1f, yaw %.1f, torso %.1f", f.Pitch, f.Yaw, f.Torso)
+	return fmt.Sprintf("pitch %.1f, heading %.1f", f.Pitch, f.Heading)
 }
 
 // Memory is the model's short memory: a fixed row of slots, all empty to begin
@@ -99,7 +98,7 @@ func (m *Memory) Brief() string {
 		}
 		filled = append(filled, map[string]any{
 			"slot": i + 1, "text": f.Text, "at": f.At.Format("01-02 15:04"),
-			"pitch": f.Pitch, "yaw": f.Yaw, "torso": f.Torso,
+			"pitch": f.Pitch, "heading": f.Heading,
 		})
 	}
 	if len(filled) == 0 {

@@ -25,6 +25,7 @@ var openapiJSON []byte
 type Actuator interface {
 	Scan() []robot.State
 	SetTorque(id byte, on bool) error
+	TorqueEnabled(id byte) (bool, error)
 	PresentPosition(id byte) (int32, error)
 	MoveRad(id byte, rad float64, duration time.Duration) (time.Duration, error)
 	WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error)
@@ -43,7 +44,7 @@ type Server struct {
 	// moveMu is held for the full duration of a move, settle polling included.
 	moveMu sync.Mutex
 	// headGoal is the pose the last move was told to reach, the base
-	// /head/moveby shifts. The legs sag, so FK of the measured joints is not that
+	// /turn turns from. The legs sag, so FK of the measured joints is not that
 	// pose and would tilt each relative move a little more. nil until a move is
 	// commanded and again once torque is off. moveMu.
 	headGoal *headPose
@@ -77,8 +78,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /antennas", s.handleAntennas)
 	mux.HandleFunc("POST /antennas/torque", s.handleAntennaTorque)
 	mux.HandleFunc("POST /body", s.handleBody)
-	mux.HandleFunc("POST /head/goto", s.handleHeadGoto)
-	mux.HandleFunc("POST /head/moveby", s.handleHeadMoveBy)
+	mux.HandleFunc("POST /head", s.handleHead)
+	mux.HandleFunc("POST /turn", s.handleTurn)
 	mux.HandleFunc("POST /home", s.handleHome)
 	mux.HandleFunc("POST /sleep", s.handleSleep)
 	mux.HandleFunc("POST /say", s.handleSay)
@@ -109,7 +110,7 @@ func cors(h http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	fmt.Fprintln(w, "ok")
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, _ *http.Request) {
@@ -213,7 +214,7 @@ func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // Joint groups the API commands as units: antennas swing freely and body yaw is
 // a single DOF, so both are safe alone; the six stewart legs drive one rigid
-// plate and move only together, via /head/goto.
+// plate and move only together, via /head.
 const (
 	bodyID       = 10
 	rightAntenna = 17
@@ -259,8 +260,8 @@ func (c Config) settleDeadline() time.Duration {
 }
 
 type moveRequest struct {
-	Rad      float64 `json:"rad"`
-	Duration float64 `json:"duration"`
+	Torso    float64  `json:"torso"`
+	Duration *float64 `json:"duration"`
 }
 
 // moveSingle drives a group of motors to absolute angles, each over dur. The
@@ -268,9 +269,6 @@ type moveRequest struct {
 // long swing is not mistaken for a stall. It returns the duration the slowest
 // motor actually took.
 func (s *Server) moveSingle(w http.ResponseWriter, kind string, cmd map[byte]float64, dur time.Duration) (time.Duration, bool) {
-	if dur <= 0 {
-		dur = s.cfg.DefaultDuration
-	}
 	// A goal within one tick of present is not representable; writing it only
 	// enables torque, and the firmware servo hunts around it until torque drops.
 	type pending struct{ goal, present int32 }
@@ -330,11 +328,12 @@ func (s *Server) handleBody(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	d := s.moveDuration(body.Duration)
 	if !s.lockMove(w) {
 		return
 	}
 	defer s.unlockMove()
-	teff, ok := s.moveSingle(w, "body", map[byte]float64{bodyID: body.Rad}, time.Duration(body.Duration*float64(time.Second)))
+	teff, ok := s.moveSingle(w, "body", map[byte]float64{bodyID: body.Torso}, d)
 	if !ok {
 		return
 	}
@@ -344,12 +343,11 @@ func (s *Server) handleBody(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if s.headGoal != nil {
-		s.headGoal.bodyYaw = body.Rad
+		s.headGoal.bodyYaw = body.Torso
 	}
 	writeJSON(w, map[string]any{
-		"present_ticks": now,
-		"present_rad":   robot.TicksToRad(now),
-		"duration":      teff.Seconds(),
+		"pose":     map[string]any{"torso": robot.TicksToRad(now)},
+		"duration": teff.Seconds(),
 	})
 }
 
@@ -358,7 +356,7 @@ func (s *Server) handleBody(w http.ResponseWriter, req *http.Request) {
 type antennaRequest struct {
 	Left     *float64 `json:"left"`
 	Right    *float64 `json:"right"`
-	Duration float64  `json:"duration"`
+	Duration *float64 `json:"duration"`
 }
 
 // antennaTorqueRequest powers either or both antennas; an omitted field leaves
@@ -389,13 +387,14 @@ func (s *Server) handleAntennas(w http.ResponseWriter, req *http.Request) {
 	if body.Left != nil {
 		cmd[leftAntenna] = *body.Left
 	}
+	dur := s.moveDuration(body.Duration)
 	if !s.lockMove(w) {
 		return
 	}
 	defer s.unlockMove()
 	// Both goals are written before settling is confirmed, so the pair starts together.
-	dur := time.Duration(body.Duration * float64(time.Second))
-	if _, ok := s.moveSingle(w, "antennas", cmd, dur); !ok {
+	teff, ok := s.moveSingle(w, "antennas", cmd, dur)
+	if !ok {
 		return
 	}
 	pose, err := s.antennaPose()
@@ -403,7 +402,7 @@ func (s *Server) handleAntennas(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"pose": pose})
+	writeJSON(w, map[string]any{"pose": pose, "duration": teff.Seconds()})
 }
 
 // antennaPose reports where both antennas are, in the terms a request uses, so a
@@ -465,7 +464,26 @@ func (s *Server) handleAntennaTorque(w http.ResponseWriter, req *http.Request) {
 	if len(off) > 0 {
 		s.watch.setLimp(off...)
 	}
-	fmt.Fprintln(w, "ok")
+	torque, err := s.antennaTorque()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"torque": torque})
+}
+
+// antennaTorque reports whether each antenna is powered, in the terms a request
+// uses, so a client that moved one of them can still track the pair.
+func (s *Server) antennaTorque() (map[string]any, error) {
+	torque := make(map[string]any, 2)
+	for name, id := range map[string]byte{"left": leftAntenna, "right": rightAntenna} {
+		enabled, err := s.robot.TorqueEnabled(id)
+		if err != nil {
+			return nil, err
+		}
+		torque[name] = enabled
+	}
+	return torque, nil
 }
 
 // Body-yaw limits live in the library (robot.MaxRelYaw, robot.MaxBodyYaw).
@@ -491,17 +509,37 @@ type headRequest struct {
 	Z        float64  `json:"z"`
 	Roll     float64  `json:"roll"`
 	Pitch    float64  `json:"pitch"`
-	Yaw      float64  `json:"yaw"`
-	BodyYaw  *float64 `json:"body_yaw"`
-	Duration float64  `json:"duration"`
+	Heading  float64  `json:"heading"`
+	Torso    *float64 `json:"torso"`
+	Duration *float64 `json:"duration"`
 }
 
-// handleHeadGoto moves the whole head to an absolute pose. The library solves
+// moveDuration resolves a request's duration pointer to a glide time: an
+// omitted duration means the daemon default, an explicit 0 means as fast as the
+// velocity cap allows. Callers that bound a move check the result against
+// maxDuration.
+func (s *Server) moveDuration(dur *float64) time.Duration {
+	if dur == nil {
+		return s.cfg.DefaultDuration
+	}
+	return time.Duration(*dur * float64(time.Second))
+}
+
+// capDuration rejects a glide longer than the daemon allows, writing the error.
+func capDuration(w http.ResponseWriter, d time.Duration) bool {
+	if d > maxDuration {
+		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// handleHead moves the whole head to an absolute pose. The library solves
 // IK inside HeadMove, so the commanded joints are consistent by construction;
 // the daemon solves it once more only to run the swing guard before committing.
 // A per-leg delta guard refuses targets that would swing any leg more than
 // maxHeadStep from where it is.
-func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
+func (s *Server) handleHead(w http.ResponseWriter, req *http.Request) {
 	if s.robot == nil {
 		http.Error(w, "no robot", http.StatusConflict)
 		return
@@ -511,9 +549,8 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	d := time.Duration(body.Duration * float64(time.Second))
-	if d > maxDuration {
-		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+	d := s.moveDuration(body.Duration)
+	if !capDuration(w, d) {
 		return
 	}
 	if !s.lockMove(w) {
@@ -521,25 +558,26 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	}
 	defer s.unlockMove()
 
+	s.gotoPose(w, "head", kin.PoseXYZRPY(body.X, body.Y, body.Z, body.Roll, body.Pitch, body.Heading), body.Torso, d)
+}
+
+// gotoPose commands an absolute pose: guards, glide, report. The move lock must
+// already be held. A nil bodyYaw keeps the torso where it is
+func (s *Server) gotoPose(w http.ResponseWriter, kind string, pose kin.Mat4, bodyYaw *float64, d time.Duration) {
 	present, err := s.robot.HeadPresent()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// body_yaw omitted means "keep the torso where it is", so a caller does not
-	// have to read and echo the current yaw just to avoid spinning the body.
-	bodyYaw := present[0]
-	if body.BodyYaw != nil {
-		bodyYaw = *body.BodyYaw
+	if bodyYaw == nil {
+		bodyYaw = &present[0]
 	}
-
 	k, err := getKin()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	pose := kin.PoseXYZRPY(body.X, body.Y, body.Z, body.Roll, body.Pitch, body.Yaw)
-	want, err := k.IKSafe(pose, bodyYaw, robot.MaxRelYaw, robot.MaxBodyYaw)
+	want, err := k.IKSafe(pose, *bodyYaw, robot.MaxRelYaw, robot.MaxBodyYaw)
 	if errors.Is(err, kin.ErrUnreachable) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -554,8 +592,8 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	}
 
 	goal := &headPose{pose: pose, bodyYaw: want[0]}
-	q, nudges, residual, teff, moved := s.moveTo(w, "head/goto", want, goal, d, func() ([7]float64, []robot.Nudge, error) {
-		return s.robot.HeadMove(pose, bodyYaw, d)
+	q, nudges, residual, teff, moved := s.moveTo(w, kind, want, goal, d, func(dur time.Duration) ([7]float64, []robot.Nudge, error) {
+		return s.robot.HeadMove(pose, *bodyYaw, dur)
 	})
 	if !moved {
 		return
@@ -570,24 +608,42 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, headReport(q, present, after, nudges, residual, teff, goal))
 }
 
-// handleHeadMoveBy shifts the head by a pose delta, so a client never has to track
-// the absolute pose. The base is the last commanded pose rather than a fresh FK of
-// the encoders: the legs sag asymmetrically, and re-measuring it each press tilts
-// every target a little more than the last. With nothing commanded yet it falls back
-// to FK of the measured joints, which advances the shared kin seed, hence moveMu.
-func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
+// The neck leads a turn up to maxNeck and the torso carries the rest.
+const (
+	maxNeck    = 0.7
+	torsoShare = 0.4
+)
+
+// torsoFor is the torso target for a gaze: the neck takes its share up to
+// maxNeck and the torso absorbs the overflow.
+func torsoFor(gaze float64) float64 {
+	neck := math.Max(-maxNeck, math.Min(maxNeck, gaze*(1-torsoShare)))
+	return gaze - neck
+}
+
+type turnRequest struct {
+	Heading  *float64 `json:"heading"`
+	Pitch    *float64 `json:"pitch"`
+	Turn     *float64 `json:"turn"`
+	Duration *float64 `json:"duration"`
+}
+
+// handleTurn points the head at an absolute gaze or turns it by a relative
+// amount (turn wins over heading); the daemon splits neck and torso. Omitted
+// fields hold, so a request can tilt pitch alone. The base for turn is the last
+// commanded pose, not the sagging one the encoders report.
+func (s *Server) handleTurn(w http.ResponseWriter, req *http.Request) {
 	if s.robot == nil {
 		http.Error(w, "no robot", http.StatusConflict)
 		return
 	}
-	var body headRequest
+	var body turnRequest
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	d := time.Duration(body.Duration * float64(time.Second))
-	if d > maxDuration {
-		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+	d := s.moveDuration(body.Duration)
+	if !capDuration(w, d) {
 		return
 	}
 	if !s.lockMove(w) {
@@ -595,77 +651,50 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 	}
 	defer s.unlockMove()
 
-	present, err := s.robot.HeadPresent()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	k, err := getKin()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	base := s.headGoal
 	if base == nil {
+		present, err := s.robot.HeadPresent()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		k, err := getKin()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		base = &headPose{pose: k.PresentPose(present), bodyYaw: present[0]}
 	}
-	roll, pitch, yaw := kin.EulerXYZ(base.pose)
-	target := kin.PoseXYZRPY(base.pose[3]+body.X, base.pose[7]+body.Y, base.pose[11]+body.Z,
-		roll+body.Roll, pitch+body.Pitch, yaw+body.Yaw)
-
-	bodyYaw := base.bodyYaw
-	if body.BodyYaw != nil {
-		bodyYaw += *body.BodyYaw
+	roll, pitch, gaze := kin.EulerXYZ(base.pose)
+	if body.Heading != nil {
+		gaze = *body.Heading
 	}
-	want, err := k.IKSafe(target, bodyYaw, robot.MaxRelYaw, robot.MaxBodyYaw)
-	if errors.Is(err, kin.ErrUnreachable) {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	if body.Turn != nil {
+		gaze += *body.Turn
 	}
-
-	if worst, bad := maxLegDelta(present, want); bad {
-		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f); command a smaller delta", worst, maxHeadStep), http.StatusConflict)
-		return
+	if body.Pitch != nil {
+		pitch = *body.Pitch
 	}
-
-	goal := &headPose{pose: target, bodyYaw: want[0]}
-	q, nudges, residual, teff, moved := s.moveTo(w, "head/moveby", want, goal, d, func() ([7]float64, []robot.Nudge, error) {
-		return s.robot.HeadMove(target, bodyYaw, d)
-	})
-	if !moved {
-		return
-	}
-	after, err := s.robot.HeadPresent()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, headReport(q, present, after, nudges, residual, teff, goal))
+	s.gotoPose(w, "turn", kin.PoseXYZRPY(0, 0, 0, roll, pitch, gaze), ptr(torsoFor(gaze)), d)
 }
 
-// moveTo glides the head with glide and waits for it to come to rest, writing
-// the failure response itself: a bus error, or 504 when the head is still
-// travelling at the deadline. moved=false means the caller must return. The
-// glide is the clock, so dur is the effective duration. A head sagging a few
-// ticks under gravity is at rest, and the caller decides whether that is close
-// enough. goal is the pose q was solved for, remembered as the base of the next
-// relative move; nil for a goal that is not an IK solution. want is the joint
-// vector the glide is expected to command, announced before the glide so a
-// watcher's claim on its own move has not expired by the time it lands.
-func (s *Server) moveTo(w http.ResponseWriter, kind string, want [7]float64, goal *headPose, dur time.Duration, glide func() ([7]float64, []robot.Nudge, error)) ([7]float64, []robot.Nudge, int32, time.Duration, bool) {
-	if dur <= 0 {
-		dur = s.cfg.DefaultDuration
-	}
+// moveTo glides the head and waits for it to come to rest, writing the failure
+// response itself: a bus error, or 504 when the head is still travelling at the
+// deadline. moved=false means the caller must return. dur is the effective glide
+// time and is handed to glide. A head sagging a few ticks under gravity is at
+// rest, and the caller decides whether that is close enough.
+// goal is the pose q was solved for, remembered as the base of the next relative
+// move; nil for a goal that is not an IK solution. want is the joint vector the
+// glide is expected to command, announced before the glide so a watcher's claim
+// on its own move has not expired by the time it lands.
+func (s *Server) moveTo(w http.ResponseWriter, kind string, want [7]float64, goal *headPose, dur time.Duration, glide func(dur time.Duration) ([7]float64, []robot.Nudge, error)) ([7]float64, []robot.Nudge, int32, time.Duration, bool) {
 	goals := make(map[byte]float64, len(robot.HeadIDs))
 	for i, id := range robot.HeadIDs {
 		goals[id] = want[i]
 	}
 	s.watch.powered(robot.HeadIDs[:]...)
 	s.watch.command(kind, goals, dur)
-	q, nudges, err := glide()
+	q, nudges, err := glide(dur)
 	if err != nil {
 		s.headGoal = nil
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -736,12 +765,14 @@ func headReport(target, before, after [7]float64, nudges []robot.Nudge, residual
 }
 
 // poseReport is the achieved pose in request terms. The legs always reach the
-// goal's orientation, so pitch/yaw are the goal's; only the torso can be pulled
-// in by IKSafe, so torso is the commanded joint rather than the requested one.
+// goal's orientation, so pitch/heading are the goal's; only the torso can be
+// pulled in by IKSafe, so torso is the commanded joint rather than the requested one.
 func poseReport(pose kin.Mat4, torso float64) map[string]any {
 	_, p, y := kin.EulerXYZ(pose)
-	return map[string]any{"pitch": p, "yaw": y, "torso": torso}
+	return map[string]any{"pitch": p, "heading": y, "torso": torso}
 }
+
+func ptr(v float64) *float64 { return &v }
 
 // Predefined poses. Sleep's legs are the measured limp rest pose, owned by the
 // library (robot.SleepJoints): holding it costs almost no torque, so cutting
@@ -768,7 +799,7 @@ func homeJoints() ([7]float64, error) {
 
 // poseRequest is the optional body of the pose shortcuts.
 type poseRequest struct {
-	Duration float64 `json:"duration"`
+	Duration *float64 `json:"duration"`
 }
 
 func (s *Server) parsePoseDuration(w http.ResponseWriter, req *http.Request) (time.Duration, bool) {
@@ -777,12 +808,8 @@ func (s *Server) parsePoseDuration(w http.ResponseWriter, req *http.Request) (ti
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return 0, false
 	}
-	d := time.Duration(body.Duration * float64(time.Second))
-	if d == 0 {
-		d = s.cfg.DefaultDuration
-	}
-	if d > maxDuration {
-		http.Error(w, fmt.Sprintf("duration %s above cap %s", d, maxDuration), http.StatusBadRequest)
+	d := s.moveDuration(body.Duration)
+	if !capDuration(w, d) {
 		return 0, false
 	}
 	return d, true
@@ -819,8 +846,8 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	goal := &headPose{pose: kin.Identity()}
-	q, nudges, residual, teff, moved := s.moveTo(w, "home", home, goal, d, func() ([7]float64, []robot.Nudge, error) {
-		return s.robot.HeadMove(kin.Identity(), 0, d)
+	q, nudges, residual, teff, moved := s.moveTo(w, "home", home, goal, d, func(dur time.Duration) ([7]float64, []robot.Nudge, error) {
+		return s.robot.HeadMove(kin.Identity(), 0, dur)
 	})
 	if !moved {
 		return
@@ -888,8 +915,8 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	}()
 
 	if home != ([7]float64{}) {
-		if _, _, _, _, moved := s.moveTo(w, "sleep", home, &headPose{pose: kin.Identity()}, d, func() ([7]float64, []robot.Nudge, error) {
-			return s.robot.HeadMove(kin.Identity(), 0, d)
+		if _, _, _, _, moved := s.moveTo(w, "sleep", home, &headPose{pose: kin.Identity()}, d, func(dur time.Duration) ([7]float64, []robot.Nudge, error) {
+			return s.robot.HeadMove(kin.Identity(), 0, dur)
 		}); !moved {
 			return
 		}
@@ -901,8 +928,8 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	}
 	// The sleep pose is measured rather than solved, so it is not a pose a
 	// relative move can build on.
-	q, nudges, residual, teff, moved := s.moveTo(w, "sleep", robot.SleepJoints, nil, d, func() ([7]float64, []robot.Nudge, error) {
-		return s.robot.SleepMove(d)
+	q, nudges, residual, teff, moved := s.moveTo(w, "sleep", robot.SleepJoints, nil, d, func(dur time.Duration) ([7]float64, []robot.Nudge, error) {
+		return s.robot.SleepMove(dur)
 	})
 	if !moved {
 		return
@@ -929,9 +956,6 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 // the pair. It returns the name of an antenna that stopped short of goal (""
 // when both settled), the duration the move takes, and a bus error.
 func (s *Server) parkAntennas(kind string, rad [2]float64, dur time.Duration) (string, time.Duration, error) {
-	if dur <= 0 {
-		dur = s.cfg.DefaultDuration
-	}
 	ids := [2]byte{rightAntenna, leftAntenna}
 	goals := map[byte]float64{rightAntenna: rad[0], leftAntenna: rad[1]}
 	s.watch.powered(rightAntenna, leftAntenna)

@@ -161,11 +161,6 @@ document.addEventListener('alpine:init', () => {
     base: localStorage.getItem('reachyBase') || '/api',
     step: 0.1,
     maxPitch: 0.35,
-    // The neck leads a turn up to maxNeck and the torso carries the rest, so the
-    // torso keeps moving after the neck is full. maxYaw is only a display bound;
-    // the estimate is synced from the server's reported pose, so the torso runs to
-    // the server's own limit rather than stopping here.
-    maxYaw: 3.1, maxNeck: 0.7, torsoShare: 0.4,
     nudgeDuration: 0.15,
     // More than a full turn, so the press always reaches the limit the server allows.
     fullTurn: 10, turnDuration: 5,
@@ -199,8 +194,8 @@ document.addEventListener('alpine:init', () => {
     soundOn: true,
     memory: { slots: [], max: 0 },
 
-    pose: { pitch: 0, yaw: 0, torso: 0 },
-    acked: { pitch: 0, yaw: 0, torso: 0 },
+    pose: { pitch: 0, heading: 0, torso: 0 },
+    acked: { pitch: 0, heading: 0, torso: 0 },
     pending: null,
     busy: false,
     asleep: false,
@@ -252,7 +247,7 @@ document.addEventListener('alpine:init', () => {
     get poseNote() {
       const d = (r) => Math.round(r * 180 / Math.PI)
       return this.asleep ? 'asleep — Home first, or any arrow wakes it'
-                         : `pitch ${d(this.pose.pitch)}°, head ${d(this.pose.yaw)}°, torso ${d(this.pose.torso)}°`
+                         : `pitch ${d(this.pose.pitch)}°, head ${d(this.pose.heading)}°, torso ${d(this.pose.torso)}°`
     },
     knobDeg(side) { return this.antKnob[side] },
     knobNote(side) { return `${Math.round(this.antKnob[side])}°` },
@@ -262,7 +257,7 @@ document.addEventListener('alpine:init', () => {
     factMeta(f) {
       const d = (v) => `${Math.round(v)}°`
       const t = new Date(f.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      return ` · ${t} · pitch ${d(f.pitch_deg)} yaw ${d(f.yaw_deg)} torso ${d(f.torso_deg)}`
+      return ` · ${t} · pitch ${d(f.pitch_deg)} heading ${d(f.heading_deg)}`
     },
 
     // Adopt where the robot actually is, leaving a dial the user is holding alone.
@@ -397,41 +392,25 @@ document.addEventListener('alpine:init', () => {
       this.nudge(move[0], move[1])
     },
 
-    // Torso target for a gaze target: the neck takes its share up to maxNeck and
-    // the torso absorbs the overflow, so both move on a small turn and the torso
-    // keeps moving on a large one.
-    torsoFor(gaze) {
-      const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v))
-      return gaze - clamp(gaze * (1 - this.torsoShare), this.maxNeck)
-    },
-
+    // A press is a turn: the daemon splits it between neck and torso, so the
+    // torso runs to the server's own limit.
     nudge(dpitch, dyaw, dur = this.nudgeDuration) {
       if (this.asleep) return this.home()
       const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v))
-      const turn = clamp(this.pose.yaw + dyaw, this.maxYaw) - this.pose.yaw
-      const est = {
-        pitch: clamp(this.pose.pitch + dpitch, this.maxPitch),
-        yaw: this.pose.yaw + turn,
-        torso: this.torsoFor(this.pose.yaw + turn),
-      }
-      if (est.pitch === this.pose.pitch && turn === 0) return
+      const pitch = clamp(this.pose.pitch + dpitch, this.maxPitch)
+      if (pitch === this.pose.pitch && dyaw === 0) return
+      const est = { pitch, heading: this.pose.heading + dyaw, torso: this.pose.torso }
       // One move in flight is enough: a press that lands during a move replaces
       // the queued one instead of queueing up a sequence.
-      const move = { est, path: '/head/moveby', duration: dur }
+      const move = { est, body: { turn: dyaw, pitch }, path: '/turn', duration: dur }
       if (this.busy) { this.pending = move; return }
       this.send(move)
     },
 
-    deltaTo(est) {
-      return { pitch: est.pitch - this.pose.pitch, yaw: est.yaw - this.pose.yaw,
-               body_yaw: this.torsoFor(est.yaw) - this.pose.torso }
-    },
-
-    // Recenter is absolute: a delta from a drifted estimate would not reach neutral.
     recenter() {
       if (this.busy) return
-      this.send({ est: { pitch: 0, yaw: 0, torso: 0 }, body: { pitch: 0, yaw: 0, body_yaw: 0 },
-                 path: '/head/goto', duration: this.nudgeDuration })
+      this.send({ est: { pitch: 0, heading: 0, torso: 0 }, body: { heading: 0, pitch: 0 },
+                 path: '/turn', duration: this.nudgeDuration })
     },
     home() { this.shortcut('/home') },
     sleep() { this.shortcut('/sleep') },
@@ -517,7 +496,7 @@ document.addEventListener('alpine:init', () => {
             this.tone = 'warn'
           } else {
             this.asleep = false
-            this.pose = this.acked = { pitch: 0, yaw: 0, torso: 0 }
+            this.pose = this.acked = { pitch: 0, heading: 0, torso: 0 }
             // Only start the stream if it is not already running: reloading the
             // src while it is open makes a second request against the single-viewer lock.
             if (!this.camLive) {
@@ -536,9 +515,6 @@ document.addEventListener('alpine:init', () => {
     },
 
     async send({ est, body, path, duration }) {
-      // A queued nudge re-bases on the estimate that held when it fires, so a
-      // refused move does not leave the queued delta pointing past the head.
-      body ??= this.deltaTo(est)
       this.busy = true
       this.pose = est
       try {

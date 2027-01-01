@@ -81,7 +81,7 @@ func (a *Agent) Armed() bool       { return a.armed.Load() }
 func (a *Agent) SetArmed(on bool) {
 	a.armed.Store(on)
 	if on {
-		a.sense.push(Trigger{Reason: "armed", Note: "You were turned on. Check your surroundings."})
+		a.sense.push(Trigger{Reason: "armed", Note: "You were turned on. Check your surroundings, get a sense of the room around you."})
 		return
 	}
 	a.observed.Set("resting. press the armed button to wake me", "warn")
@@ -269,8 +269,8 @@ func (a *Agent) round(ctx context.Context, messages *[]Message, defs []Tool) (mo
 
 // brief is the standing context: what the robot is and what it recently said, so
 // it does not repeat itself across turns. Where the head points is deliberately
-// absent: the model only ever sends deltas, and each move reports where it ended
-// up, so a copy taken once per turn would go stale inside the turn it is sent in.
+// absent: every move reports the heading reached, so a copy taken once per turn
+// would go stale inside the turn it is sent in.
 func (a *Agent) brief() string {
 	state, err := a.tools.Run(context.Background(), "get_state", nil)
 	body := systemPrompt

@@ -574,8 +574,8 @@ func TestQuietWindowHidesTheAgentsOwnMove(t *testing.T) {
 func TestForeignCommandIsHumanControl(t *testing.T) {
 	s := NewSense(NewClient("http://unused"), Config{}, testLogger())
 
-	s.ExpectMove("head/moveby", 1)
-	s.onCommand(commandEvent{Kind: "head/moveby", Duration: 1})
+	s.ExpectMove("turn", 1)
+	s.onCommand(commandEvent{Kind: "turn", Duration: 1})
 	select {
 	case trig := <-s.out:
 		t.Fatalf("the agent's own move was read as a human: %s", trig.Reason)
@@ -583,7 +583,7 @@ func TestForeignCommandIsHumanControl(t *testing.T) {
 	}
 
 	// The claim is spent, so the next one of the same kind is somebody else.
-	s.onCommand(commandEvent{Kind: "head/moveby", Duration: 1})
+	s.onCommand(commandEvent{Kind: "turn", Duration: 1})
 	trig, ok := s.Next(context.Background())
 	if !ok || trig.Reason != "human_control" {
 		t.Errorf("got %+v, want human_control", trig)

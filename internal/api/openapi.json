@@ -3,7 +3,7 @@
   "info": {
     "title": "goreachable",
     "version": "0.1.0",
-    "description": "Thin REST daemon for the Reachy Mini motor bus. Positions are absolute, in radians on the motor output shaft (0..2pi over 4096 ticks). Errors are plain text."
+    "description": "Thin REST daemon for the Reachy Mini motor bus. Positions are absolute, in radians on the motor output shaft (0..2pi over 4096 ticks). Successes are JSON. Errors are plain text, except the two that carry state a client acts on: 423 names every motor's position and a head-move 504 reports the residual, both as JSON objects with an error field."
   },
   "servers": [{ "url": "http://localhost:8080" }],
   "paths": {
@@ -11,7 +11,7 @@
       "get": {
         "summary": "Liveness probe",
         "responses": {
-          "200": { "description": "ok" }
+          "200": { "description": "The daemon is up", "content": { "application/json": { "schema": { "type": "object", "properties": { "ok": { "type": "boolean", "const": true } } } } } }
         }
       }
     },
@@ -93,10 +93,10 @@
         }
       }
     },
-    "/head/goto": {
+    "/head": {
       "post": {
         "summary": "Move the whole head to an absolute pose",
-        "description": "Solves closed-form IK for the requested pose and commands body yaw plus all six Stewart legs as one consistent set. The legs are rigidly coupled and must never be moved individually. Goals are synced into each leg's firmware angle range before torque is enabled; if a limp head rests outside a limit, the goal is nudged in range and reported in the response (measurements are never altered). A guard refuses targets that would swing any leg more than 2.0 rad from where it is; command closer poses in sequence for larger moves. With duration > 0 the move glides in interpolated steps, which is the safe way to travel far.",
+        "description": "Solves closed-form IK for the requested pose and commands the torso plus all six Stewart legs as one consistent set. The legs are rigidly coupled and must never be moved individually. Goals are synced into each leg's firmware angle range before torque is enabled; if a limp head rests outside a limit, the goal is nudged in range and reported in the response (measurements are never altered). A guard refuses targets that would swing any leg more than 2.0 rad from where it is; command closer poses in sequence for larger moves. With duration > 0 the move glides in interpolated steps, which is the safe way to travel far.",
         "requestBody": {
           "required": true,
           "content": {
@@ -108,7 +108,7 @@
         },
         "responses": {
           "200": {
-            "description": "Target and measured joint angles [body_yaw, stewart_1..6] in radians",
+            "description": "Target and measured joint angles [torso, stewart_1..6] in radians",
             "content": {
               "application/json": {
                 "schema": {
@@ -159,23 +159,23 @@
         }
       }
     },
-    "/head/moveby": {
+    "/turn": {
       "post": {
-        "summary": "Shift the head by a pose delta",
-        "description": "Every field is a delta from the pose the head was last commanded to, so a client never has to track the absolute pose: it says how far to move, not where to be. Absent fields are zero, so a request can tilt pitch alone. The base is the commanded pose rather than a reading of the encoders, because the legs sag asymmetrically under gravity and re-measuring it would tilt each successive move a little more. Home, /head/goto and a daemon restart re-sync the base; /sleep clears it, since a limp head has none. The same leg-swing guard and IK workspace apply to the resulting target, so repeated deltas stop being accepted at the edge of the workspace rather than clamping. Same response as /head/goto.",
+        "summary": "Point the head at a gaze, neck and torso split by the daemon",
+        "description": "One number says where the head looks: heading is the head's world yaw in radians (0 straight ahead of the body, positive to the left), pitch tilts the nose. turn is a relative alternative to heading, applied to the last commanded pose; it wins when both are given. Omitted fields hold, so a request can tilt pitch alone. The daemon splits the gaze between neck and torso (the neck leads up to ~40 degrees, the torso carries the rest), so a caller never tracks the torso. The reply's pose reports the achieved gaze: heading is where the face ended up, torso the share the torso took.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/HeadDeltaRequest" },
-              "example": { "pitch": 0.1, "duration": 0.4 }
+              "schema": { "$ref": "#/components/schemas/TurnRequest" },
+              "example": { "heading": 1.57, "pitch": 0.1, "duration": 1.5 }
             }
           }
         },
         "responses": {
           "200": { "$ref": "#/components/responses/HeadMoveResult" },
-          "400": { "description": "Malformed body, duration above cap, or the resulting pose is unreachable" },
-          "409": { "description": "No robot, or the resulting pose is rejected by the leg-swing guard" },
+          "400": { "description": "Malformed body, duration above cap, or the gaze is unreachable" },
+          "409": { "description": "No robot, or the target is rejected by the leg-swing guard" },
           "423": { "$ref": "#/components/responses/Busy" },
           "500": { "$ref": "#/components/responses/MotorError" },
           "504": { "description": "The head was still travelling at the deadline" }
@@ -185,7 +185,7 @@
     "/home": {
       "post": {
         "summary": "Stand the robot at the neutral pose",
-        "description": "Shortcut for the pose every other pose is measured from: torso at 0, head at the neutral IK solution, antennas parked at ±10°. One glide reaches it from anywhere, since every commanded leg position is within the swing guard of home. The reply is the same shape as /head/goto.",
+        "description": "Shortcut for the pose every other pose is measured from: torso at 0, head at the neutral IK solution, antennas parked at ±10°. One glide reaches it from anywhere, since every commanded leg position is within the swing guard of home. The reply is the same shape as /head.",
         "requestBody": {
           "required": false,
           "content": {
@@ -242,20 +242,20 @@
     },
     "/body": {
       "post": {
-        "summary": "Rotate the body to an absolute yaw",
-        "description": "Body rotation is a single DOF under the head assembly, so it is safe to move alone. Writes goal=present before enabling torque, so it never jumps. Limits are enforced by the motor firmware (EEPROM). The speed is derived from the duration and the distance to travel; a duration outside what the configured velocity range allows falls back to the fastest or slowest possible, and the response reports the duration actually used.",
+        "summary": "Rotate the torso to an absolute angle",
+        "description": "The torso is a single DOF under the head assembly, so it is safe to move alone. Writes goal=present before enabling torque, so it never jumps. Limits are enforced by the motor firmware (EEPROM). The speed is derived from the duration and the distance to travel; a duration outside what the configured velocity range allows falls back to the fastest or slowest possible, and the response reports the duration actually used.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": { "$ref": "#/components/schemas/MoveRequest" },
-              "example": { "rad": 0.5, "duration": 2 }
+              "example": { "torso": 0.5, "duration": 2 }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Settled position of the body motor and the duration the move took",
+            "description": "Where the torso ended up and how long the move took",
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/MoveResult" } }
             }
@@ -282,7 +282,7 @@
           }
         },
         "responses": {
-          "200": { "description": "Where both antennas ended up, including one left where it was", "content": { "application/json": { "schema": { "type": "object", "properties": { "pose": { "type": "object", "required": ["left", "right"], "properties": { "left": { "type": "number" }, "right": { "type": "number" } } } } } } } },
+          "200": { "description": "Where both antennas ended up, including one left where it was, and how long the move took", "content": { "application/json": { "schema": { "type": "object", "properties": { "pose": { "type": "object", "required": ["left", "right"], "properties": { "left": { "type": "number" }, "right": { "type": "number" } } }, "duration": { "type": "number" } } } } } },
           "400": { "description": "Malformed body or no antenna given" },
           "409": { "$ref": "#/components/responses/NoRobot" },
           "423": { "$ref": "#/components/responses/Busy" },
@@ -312,7 +312,7 @@
           }
         },
         "responses": {
-          "200": { "description": "ok" },
+          "200": { "description": "Whether each antenna is now powered", "content": { "application/json": { "schema": { "type": "object", "properties": { "torque": { "type": "object", "required": ["left", "right"], "properties": { "left": { "type": "boolean" }, "right": { "type": "boolean" } } } } } } } },
           "400": { "description": "Malformed body or no antenna given" },
           "409": { "$ref": "#/components/responses/NoRobot" },
           "500": { "$ref": "#/components/responses/MotorError" }
@@ -371,7 +371,7 @@
   "components": {
     "responses": {
       "NoRobot": { "description": "Daemon started with -no-robot, no bus open" },
-      "HeadMoveResult": { "description": "Target and measured joint angles [body_yaw, stewart_1..6] in radians", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadMoveResultBody" } } } },
+      "HeadMoveResult": { "description": "Target and measured joint angles [torso, stewart_1..6] in radians", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadMoveResultBody" } } } },
       "Busy": { "description": "Another move is in progress; the daemon does not queue. Body reports the error and the current position of every motor, same shape as GET /motors.", "content": { "application/json": { "schema": { "type": "object", "properties": { "error": { "type": "string" }, "motors": { "type": "array", "items": { "$ref": "#/components/schemas/MotorState" } } } } } } },
       "MotorError": { "description": "Serial bus or motor error" },
       "CameraBusy": { "description": "The device is streaming to another client, or another process holds the camera. Plain text names the device." },
@@ -403,7 +403,7 @@
           "residual_ticks": { "type": "integer", "format": "int32" },
           "duration": { "type": "number" },
           "nudges": { "type": "array", "items": { "type": "object" } },
-          "pose": { "type": "object", "description": "The pose the daemon actually commanded, in the same terms a request uses: pitch and yaw are the head's world orientation, torso is the body yaw. IKSafe's limits may pull the torso in, so this is the authoritative pose a relative client should track. Absent on /sleep, whose limp pose is not an IK solution.", "properties": { "pitch": { "type": "number" }, "yaw": { "type": "number" }, "torso": { "type": "number" } } }
+          "pose": { "type": "object", "description": "The pose the daemon actually commanded, in the same terms a request uses: pitch and heading are the head's world orientation, torso is where the body points. IKSafe's limits may pull the torso in, so this is the authoritative pose a relative client should track. Absent on /sleep, whose limp pose is not an IK solution.", "properties": { "pitch": { "type": "number" }, "heading": { "type": "number" }, "torso": { "type": "number" } } }
         }
       },
       "MotorState": {
@@ -421,18 +421,17 @@
       },
       "MoveRequest": {
         "type": "object",
-        "required": ["rad"],
+        "required": ["torso"],
         "properties": {
-          "rad": { "type": "number", "description": "Absolute target angle, -pi..pi" },
-          "duration": { "type": "number", "description": "Glide time in seconds. Speed is derived from it; a request outside the achievable range falls back to the fastest or slowest possible and the response reports the duration used. Omitted uses the daemon default." }
+          "torso": { "type": "number", "description": "Absolute torso angle, -pi..pi" },
+          "duration": { "type": "number", "description": "Glide time in seconds. Speed is derived from it; a request outside the achievable range falls back to the fastest or slowest possible and the response reports the duration used. Omitted uses the daemon default (2 s); an explicit 0 is as fast as the velocity cap allows." }
         }
       },
       "MoveResult": {
         "type": "object",
-        "required": ["present_ticks", "present_rad"],
+        "required": ["pose"],
         "properties": {
-          "present_ticks": { "type": "integer", "format": "int32" },
-          "present_rad": { "type": "number" },
+          "pose": { "type": "object", "required": ["torso"], "properties": { "torso": { "type": "number", "description": "Measured torso angle after the move, -pi..pi" } } },
           "duration": { "type": "number", "description": "Duration the move actually took, after clamping" }
         }
       },
@@ -442,13 +441,13 @@
         "properties": {
           "left": { "type": "number", "description": "Absolute target angle, -pi..pi" },
           "right": { "type": "number", "description": "Absolute target angle, -pi..pi" },
-          "duration": { "type": "number", "description": "Glide time in seconds; speed derived from it and clamped to the configured range" }
+          "duration": { "type": "number", "description": "Glide time in seconds; speed derived from it and clamped to the configured range. Omitted uses the daemon default (2 s); an explicit 0 is as fast as the velocity cap allows." }
         }
       },
       "PoseRequest": {
         "type": "object",
         "properties": {
-          "duration": { "type": "number", "default": 3, "maximum": 10, "description": "Glide time in seconds for both the head and the antennas" }
+          "duration": { "type": "number", "default": 2, "maximum": 10, "description": "Glide time in seconds for both the head and the antennas. Omitted uses the daemon default (2 s); an explicit 0 is as fast as the velocity cap allows." }
         }
       },
       "HeadRequest": {
@@ -459,23 +458,19 @@
           "z": { "type": "number", "default": 0, "description": "Lift relative to the neutral pose" },
           "roll": { "type": "number", "default": 0, "description": "radians" },
           "pitch": { "type": "number", "default": 0 },
-          "yaw": { "type": "number", "default": 0 },
-          "body_yaw": { "type": "number", "description": "Body rotation target in radians; omitted means keep the torso at its current yaw. Clamped to mechanical limits." },
-          "duration": { "type": "number", "default": 0, "maximum": 10, "description": "Glide time in seconds; the only speed control. Omitted or 0 uses the daemon default. The head always travels by interpolation, so duration is exact; the reply always waits for the head to come to rest and reports the duration used." }
+          "heading": { "type": "number", "default": 0, "description": "Head world yaw in radians: 0 straight ahead of the body, positive to the left" },
+          "torso": { "type": "number", "description": "Torso target in radians; omitted means keep the torso where it is. Clamped to mechanical limits." },
+          "duration": { "type": "number", "default": 2, "maximum": 10, "description": "Glide time in seconds; the only speed control. Omitted uses the daemon default (2 s); an explicit 0 is as fast as the velocity cap allows. The head always travels by interpolation, so duration is exact; the reply always waits for the head to come to rest and reports the duration used." }
         }
       },
-      "HeadDeltaRequest": {
+      "TurnRequest": {
         "type": "object",
-        "description": "Deltas from the pose the head was last commanded to. Same fields as HeadRequest, interpreted as offsets; body_yaw is an offset from the torso's current yaw.",
+        "description": "An absolute gaze, or a relative turn of it. The daemon owns the neck/torso split.",
         "properties": {
-          "x": { "type": "number", "default": 0, "description": "Head translation delta, metres" },
-          "y": { "type": "number", "default": 0 },
-          "z": { "type": "number", "default": 0 },
-          "roll": { "type": "number", "default": 0, "description": "radians" },
-          "pitch": { "type": "number", "default": 0 },
-          "yaw": { "type": "number", "default": 0 },
-          "body_yaw": { "type": "number", "description": "Torso rotation delta in radians; omitted means keep the torso where it is. Clamped to mechanical limits." },
-          "duration": { "type": "number", "default": 0, "maximum": 10, "description": "Glide time in seconds, as in HeadRequest." }
+          "heading": { "type": "number", "description": "Head world yaw in radians: 0 straight ahead of the body, positive to the left. The torso turns with the neck, so the full range is reachable." },
+          "pitch": { "type": "number", "description": "Nose up in radians; omitted means keep the current pitch." },
+          "turn": { "type": "number", "description": "Relative yaw delta in radians, applied to the last commanded pose. Wins over heading when both are given." },
+          "duration": { "type": "number", "description": "Glide time in seconds. Omitted means the daemon default (2 s); an explicit 0 is as fast as the velocity cap allows." }
         }
       }
     }

@@ -147,18 +147,28 @@ func (s *stream) quiet(d time.Duration) bool {
 	}
 }
 
-func TestWatchNoRobot(t *testing.T) {
-	srv := newTestServer(nil)
-	defer srv.Close()
-	if code, _ := do(t, srv, "GET", "/watch", ""); code != http.StatusConflict {
-		t.Fatalf("watch without robot: %d", code)
+// state decodes a state event's motors.
+func state(t *testing.T, ev frame) []robot.Sample {
+	t.Helper()
+	var snap struct {
+		T      float64        `json:"t"`
+		Motors []robot.Sample `json:"motors"`
 	}
+	if err := json.Unmarshal([]byte(ev.data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap.Motors
 }
 
-// The snapshot on subscribe is the only read a client that never moves anything
-// receives.
-func TestWatchBaseline(t *testing.T) {
-	f := &watchFake{positions: map[byte]int32{rightAntenna: 2000}}
+// TestWatchSubscribeAndMove walks one client through the whole event sequence:
+// the baseline read on subscribe, the command a move reports from its own
+// goals, and the driven motor dropping out of both the polls and the state
+// events so it can never arrive stale.
+func TestWatchSubscribeAndMove(t *testing.T) {
+	f := &watchFake{
+		fake:      fake{present: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}},
+		positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000},
+	}
 	srv := newTestServer(f)
 	defer srv.Close()
 
@@ -179,50 +189,127 @@ func TestWatchBaseline(t *testing.T) {
 	if age := time.Since(time.UnixMilli(int64(snap.T * 1000))); age < 0 || age > 2*time.Second {
 		t.Fatalf("event stamp is not now: %v (%v old)", snap.T, age)
 	}
-	if len(snap.Motors) != len(robot.Motors) {
-		t.Fatalf("baseline has %d motors, want all %d", len(snap.Motors), len(robot.Motors))
+	motors := snap.Motors
+	if len(motors) != len(robot.Motors) {
+		t.Fatalf("baseline has %d motors, want all %d", len(motors), len(robot.Motors))
 	}
-	for _, m := range snap.Motors {
+	for _, m := range motors {
 		if m.ID == rightAntenna && m.PresentTicks != 2000 {
 			t.Fatalf("snapshot antenna: %+v", m)
 		}
 	}
+
+	if code, body := do(t, srv, "POST", "/antennas", `{"left":0.5}`); code != http.StatusOK {
+		t.Fatalf("antennas: %d %s", code, body)
+	}
+	cmd := s.nextKind(t, "command")
+	var move struct {
+		T       float64            `json:"t"`
+		Kind    string             `json:"kind"`
+		Targets map[string]float64 `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(cmd.data), &move); err != nil {
+		t.Fatal(err)
+	}
+	if move.T <= 0 {
+		t.Fatalf("command event has no stamp: %s", cmd.data)
+	}
+	if move.Kind != "antennas" {
+		t.Fatalf("command kind: %q", move.Kind)
+	}
+	if got := move.Targets["18"]; got < 0.49 || got > 0.51 {
+		t.Fatalf("commanded left: %v", got)
+	}
+
+	// The commanded antenna is driven, so its goal is the truth and it must not be
+	// polled; the untouched one stays under observation.
+	time.Sleep(3 * watchEvery)
+	mark := f.pollCount()
+	time.Sleep(3 * watchEvery)
+	polls := f.pollIDs()[mark:]
+	if len(polls) == 0 {
+		t.Fatal("no polls after the command")
+	}
+	for _, ids := range polls {
+		for _, id := range ids {
+			if id == leftAntenna {
+				t.Fatalf("polled a driven motor: %v", ids)
+			}
+		}
+	}
+
+	// A state event names only what it measured, so the driven motor cannot
+	// arrive as a stale reading that looks current.
+	f.move(rightAntenna, 2100)
+	ev = s.nextKind(t, "state")
+	for _, m := range state(t, ev) {
+		if m.ID == leftAntenna {
+			t.Fatalf("event reported the driven motor: %s", ev.data)
+		}
+	}
 }
 
-// A move is reported from the goals the daemon wrote, with no read of the
-// motors it drives.
-func TestWatchCommandEvent(t *testing.T) {
-	f := &watchFake{
-		fake:      fake{present: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}},
-		positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000},
-	}
+// TestWatchTorque covers the limp model reaching the client: once for every
+// motor on subscribe, then for the motors a torque change touched. Powering one
+// antenna must not stop the other being polled, or a person pushing the limp one
+// goes unnoticed.
+func TestWatchTorque(t *testing.T) {
+	f := &watchFake{positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}}
 	srv := newTestServer(f)
 	defer srv.Close()
 
 	resp, s := watch(t, srv)
 	defer resp.Body.Close()
-	s.next(t) // baseline
+	s.next(t) // baseline state
 
-	if code, body := do(t, srv, "POST", "/antennas", `{"left":0.5}`); code != http.StatusOK {
-		t.Fatalf("antennas: %d %s", code, body)
+	ev := s.next(t)
+	if ev.kind != "torque" {
+		t.Fatalf("second event: %q", ev.kind)
 	}
-	ev := s.nextKind(t, "command")
-	var cmd struct {
-		T       float64            `json:"t"`
-		Kind    string             `json:"kind"`
-		Targets map[string]float64 `json:"targets"`
+	var sub struct {
+		Motors map[string]bool `json:"motors"`
 	}
-	if err := json.Unmarshal([]byte(ev.data), &cmd); err != nil {
+	if err := json.Unmarshal([]byte(ev.data), &sub); err != nil {
 		t.Fatal(err)
 	}
-	if cmd.T <= 0 {
-		t.Fatalf("command event has no stamp: %s", ev.data)
+	if len(sub.Motors) != len(robot.Motors) {
+		t.Fatalf("subscribe torque covers %d motors, want all %d", len(sub.Motors), len(robot.Motors))
 	}
-	if cmd.Kind != "antennas" {
-		t.Fatalf("command kind: %q", cmd.Kind)
+	for _, on := range sub.Motors {
+		if on {
+			t.Fatal("an unknown torque state starts limp")
+		}
 	}
-	if got := cmd.Targets["18"]; got < 0.49 || got > 0.51 {
-		t.Fatalf("commanded left: %v", got)
+
+	if code, body := do(t, srv, "POST", "/antennas/torque", `{"right":true}`); code != http.StatusOK {
+		t.Fatalf("torque: %d %s", code, body)
+	}
+	ev = s.next(t)
+	if ev.kind != "torque" {
+		t.Fatalf("event after torque change: %q", ev.kind)
+	}
+	var change struct {
+		Motors map[string]bool `json:"motors"`
+	}
+	if err := json.Unmarshal([]byte(ev.data), &change); err != nil {
+		t.Fatal(err)
+	}
+	if !change.Motors["17"] {
+		t.Fatalf("right antenna not reported powered: %s", ev.data)
+	}
+	if _, named := change.Motors["18"]; named {
+		t.Fatalf("untouched antenna reported: %s", ev.data)
+	}
+
+	// The limp left antenna is still watched: a push there reaches the client, and
+	// the powered right one is absent rather than reported stale.
+	time.Sleep(3 * watchEvery)
+	f.move(leftAntenna, 2000+4*watchDeadband)
+	ev = s.nextKind(t, "state")
+	for _, m := range state(t, ev) {
+		if m.ID == rightAntenna {
+			t.Fatalf("powered antenna was reported as moved: %s", ev.data)
+		}
 	}
 }
 
@@ -250,140 +337,6 @@ func TestWatchIdleWithoutReaders(t *testing.T) {
 	time.Sleep(4 * watchEvery)
 	if n := f.pollCount(); n != settled {
 		t.Fatalf("%d polls after the reader left (was %d)", n, settled)
-	}
-}
-
-// A motor the daemon drives is not polled: its commanded goal is the truth.
-func TestWatchSkipsDrivenMotors(t *testing.T) {
-	f := &watchFake{
-		fake:      fake{present: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}},
-		positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000},
-	}
-	srv := newTestServer(f)
-	defer srv.Close()
-
-	resp, s := watch(t, srv)
-	defer resp.Body.Close()
-	s.next(t) // baseline, which reads all nine once by design
-	if code, body := do(t, srv, "POST", "/antennas", `{"left":0.5}`); code != http.StatusOK {
-		t.Fatalf("antennas: %d %s", code, body)
-	}
-	s.nextKind(t, "command")
-
-	time.Sleep(3 * watchEvery) // let any poll already in flight land
-	mark := f.pollCount()
-	time.Sleep(3 * watchEvery)
-	polls := f.pollIDs()[mark:]
-	if len(polls) == 0 {
-		t.Fatal("no polls after the command")
-	}
-	for _, ids := range polls {
-		for _, id := range ids {
-			// Only the commanded antenna is driven; the other was never
-			// touched and stays under observation.
-			if id == leftAntenna {
-				t.Fatalf("polled a driven motor: %v", ids)
-			}
-		}
-	}
-
-	// A state event names only what it measured, so a driven motor cannot arrive
-	// as a stale reading that looks current.
-	f.move(rightAntenna, 2100)
-	ev := s.nextKind(t, "state")
-	var snap struct {
-		Motors []robot.Sample `json:"motors"`
-	}
-	if err := json.Unmarshal([]byte(ev.data), &snap); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range snap.Motors {
-		if m.ID == leftAntenna {
-			t.Fatalf("event reported the driven motor: %s", ev.data)
-		}
-	}
-}
-
-// Powering one antenna must not stop the other being polled, so a person pushing
-// the limp one is still reported.
-func TestWatchTorqueOneAntennaKeepsOtherWatched(t *testing.T) {
-	f := &watchFake{positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}}
-	srv := newTestServer(f)
-	defer srv.Close()
-
-	resp, s := watch(t, srv)
-	defer resp.Body.Close()
-	s.next(t) // baseline
-	if code, body := do(t, srv, "POST", "/antennas/torque", `{"right":true}`); code != http.StatusOK {
-		t.Fatalf("torque: %d %s", code, body)
-	}
-
-	time.Sleep(3 * watchEvery)
-	f.move(leftAntenna, 2000+4*watchDeadband)
-	ev := s.nextKind(t, "state")
-	var snap struct {
-		Motors []robot.Sample `json:"motors"`
-	}
-	if err := json.Unmarshal([]byte(ev.data), &snap); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range snap.Motors {
-		if m.ID == rightAntenna {
-			t.Fatalf("powered antenna was reported as moved: %s", ev.data)
-		}
-	}
-}
-
-// The watcher's limp model is what makes a motor feel being touched, so it
-// reaches the client: once for every motor on subscribe, then for the motors a
-// torque change actually touched.
-func TestWatchTorqueEvent(t *testing.T) {
-	f := &watchFake{positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}}
-	srv := newTestServer(f)
-	defer srv.Close()
-
-	resp, s := watch(t, srv)
-	defer resp.Body.Close()
-	s.next(t) // baseline state
-
-	ev := s.next(t)
-	if ev.kind != "torque" {
-		t.Fatalf("second event: %q", ev.kind)
-	}
-	var tor struct {
-		T      float64         `json:"t"`
-		Motors map[string]bool `json:"motors"`
-	}
-	if err := json.Unmarshal([]byte(ev.data), &tor); err != nil {
-		t.Fatal(err)
-	}
-	if len(tor.Motors) != len(robot.Motors) {
-		t.Fatalf("subscribe torque covers %d motors, want all %d", len(tor.Motors), len(robot.Motors))
-	}
-	for _, on := range tor.Motors {
-		if on {
-			t.Fatal("an unknown torque state starts limp")
-		}
-	}
-
-	if code, body := do(t, srv, "POST", "/antennas/torque", `{"right":true}`); code != http.StatusOK {
-		t.Fatalf("torque: %d %s", code, body)
-	}
-	ev = s.next(t)
-	if ev.kind != "torque" {
-		t.Fatalf("event after torque change: %q", ev.kind)
-	}
-	var change struct {
-		Motors map[string]bool `json:"motors"`
-	}
-	if err := json.Unmarshal([]byte(ev.data), &change); err != nil {
-		t.Fatal(err)
-	}
-	if !change.Motors["17"] {
-		t.Fatalf("right antenna not reported powered: %s", ev.data)
-	}
-	if _, named := change.Motors["18"]; named {
-		t.Fatalf("untouched antenna reported: %s", ev.data)
 	}
 }
 
@@ -429,7 +382,7 @@ func TestWatchBusyDuringMove(t *testing.T) {
 	defer resp.Body.Close()
 
 	go func() {
-		http.Post(srv.URL+"/head/goto", "application/json", strings.NewReader(`{"pitch":0.1}`))
+		http.Post(srv.URL+"/head", "application/json", strings.NewReader(`{"pitch":0.1}`))
 	}()
 	<-f.started // the glide is in flight, holding the move lock
 

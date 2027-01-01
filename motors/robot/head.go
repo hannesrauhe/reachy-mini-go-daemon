@@ -103,10 +103,11 @@ const defaultHeadStep = 20 * time.Millisecond
 // the flex absorbs. It is the one joint vector this package commands directly.
 var SleepJoints = [7]float64{0, -0.8038, 1.2011, -0.3805, 0.336, -1.1697, 0.7271}
 
-// Vendor yaw limits, from the official engine's inverse_kinematics_safe: a
-// single move turns the torso at most MaxRelYaw, the torso never exceeds
-// MaxBodyYaw from neutral. HeadMove enforces them; there is no override, the
-// harness has no opt-out.
+// Vendor yaw limits, from the official engine's inverse_kinematics_safe. For
+// the pure-rotation poses IKSafe sees, MaxRelYaw caps the neck — the head's
+// angle relative to the torso — and MaxBodyYaw caps the torso from neutral, so
+// a large gaze drags the torso along instead of bending the neck past its rods.
+// HeadMove enforces them; there is no override, the harness has no opt-out.
 const (
 	MaxRelYaw  = 65 * math.Pi / 180
 	MaxBodyYaw = 160 * math.Pi / 180

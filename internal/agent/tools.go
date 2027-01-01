@@ -37,9 +37,9 @@ func rightUpDeg(rad float64) float64 {
 	return (rad - homeRightRad) * 180 / math.Pi
 }
 
-// Tool is what the model can do. Everything it can say about the head is a
-// delta: absolute head yaw is a world orientation the model has no way to track,
-// and the daemon already owns the pose the deltas build on.
+// Tool is what the model can do. The head is commanded as a gaze, one heading
+// the daemon splits between neck and torso, and every move reports the heading
+// actually reached, so the model always knows where it looks.
 type Tools struct {
 	client   *Client
 	sense    *Sense
@@ -55,9 +55,8 @@ type Tools struct {
 }
 
 type poseState struct {
-	PitchDeg float64 `json:"pitch_deg"`
-	YawDeg   float64 `json:"yaw_deg"`
-	TorsoDeg float64 `json:"torso_deg"`
+	PitchDeg   float64 `json:"pitch_deg"`
+	HeadingDeg float64 `json:"heading_deg"`
 }
 
 func NewTools(client *Client, sense *Sense, observed, spoken *Notices, memory *Memory, logger *log.Logger, lookWide int) *Tools {
@@ -105,15 +104,15 @@ func (t *Tools) Defs() []Tool {
 			Params: obj(map[string]any{}, nil),
 		},
 		{
-			Name: "move_head",
-			Description: "Tilt or turn the head and torso by an amount, in degrees. All values are " +
-				"relative to where the head is now, so a positive yaw turns one way and a negative " +
-				"the other; repeat the call to go further. The neck turns up to about 40 degrees on " +
-				"its own and the torso carries the rest of a large turn.",
+			Name: "turn_head",
+			Description: "Point your face somewhere, in degrees. heading_deg is the direction you " +
+				"face: 0 straight ahead of your body, positive turning left, up to about +/-180 " +
+				"because your torso turns with you. pitch_deg tilts the nose, 0 level and positive " +
+				"up. Both are absolute, and every move reports the heading you ended up at.",
 			Params: obj(map[string]any{
-				"pitch_deg": map[string]any{"type": "number", "description": "Nose up is positive. About +/-20 is the range."},
-				"yaw_deg":   map[string]any{"type": "number", "description": "Turning left is positive. About +/-180 total is reachable by turning the torso too."},
-				"duration":  glide(),
+				"heading_deg": map[string]any{"type": "number", "description": "Direction to face. 0 straight ahead of your body, positive left."},
+				"pitch_deg":   map[string]any{"type": "number", "description": "Nose up is positive. About +/-20 is the range."},
+				"duration":    glide(),
 			}, nil),
 		},
 		{
@@ -131,10 +130,9 @@ func (t *Tools) Defs() []Tool {
 		},
 		{
 			Name: "antenna_torque",
-			Description: "Switch the holding power of an antenna on or off. Only a limp " +
+			Description: "Switch the holding power of an antenna on or off. A limp " +
 				"antenna feels being touched: off lets a person push it and you are told " +
-				"when they do, and it stays wherever it is left instead of holding itself " +
-				"up. On makes it movable again and it stops feeling pushes. Moving an " +
+				"when they do. On makes it movable again and it stops feeling pushes. Moving an " +
 				"antenna powers it, whatever you set here.",
 			Params: obj(map[string]any{
 				"left":  boolean("True holds its position, false releases it."),
@@ -142,26 +140,19 @@ func (t *Tools) Defs() []Tool {
 			}, nil),
 		},
 		{
-			Name:        "get_state",
-			Description: "Read where every motor actually is, and whether the robot is powered.",
+			Name:        "clock",
+			Description: "Read the current date and time.",
 			Params:      obj(map[string]any{}, nil),
-		},
-		{
-			Name: "clock",
-			Description: "Read the current date and time. You have no other sense of time passing: " +
-				"use this before saying anything about when something happened.",
-			Params: obj(map[string]any{}, nil),
 		},
 		{
 			Name: "remember",
 			Description: "Write one short fact into a memory slot, overwriting whatever was there. " +
-				"Slot numbers never change, so writing over one is how you correct it. Pass empty " +
-				"fact to clear a slot. Keep what is worth remembering: who people are, where things " +
-				"are, what you concluded. Not what you could simply look at again. Each write is " +
-				"stamped with the time and the direction your head was pointing.",
+				"Slot numbers never change, so writing over one is how you correct it. Each write is " +
+				"stamped with the time and the direction your head was pointing, so it's useful to call " +
+				"store facts about things while you are looking at them.",
 			Params: obj(map[string]any{
 				"slot": map[string]any{"type": "integer",
-					"description": "Which slot to write, counted from 1. Any slot you were given, or a free one."},
+					"description": "Which slot to write, counted from 1."},
 				"fact": str("One fact, one sentence. Who or what is where, what you learned."),
 			}, []string{"slot", "fact"}),
 		},
@@ -202,8 +193,8 @@ func (t *Tools) Run(ctx context.Context, name string, args map[string]any) (Resu
 		return t.say(ctx, args), nil
 	case "look":
 		return t.look(ctx)
-	case "move_head":
-		return t.moveHead(ctx, args)
+	case "turn_head":
+		return t.turnHead(ctx, args)
 	case "antenna_pose":
 		return t.antennas(ctx, args)
 	case "antenna_torque":
@@ -220,10 +211,9 @@ func (t *Tools) Run(ctx context.Context, name string, args map[string]any) (Resu
 	return Result{Text: `{"error":"unknown tool"}`}, nil
 }
 
-// whereIAm is the pose a memory is filed under: the last one commanded, the same
-// base the daemon solves relative moves from.
+// whereIAm is the pose a memory is filed under: the last gaze commanded.
 func (t *Tools) whereIAm() Fact {
-	return Fact{Pitch: t.pose.PitchDeg, Yaw: t.pose.YawDeg, Torso: t.pose.TorsoDeg}
+	return Fact{Pitch: t.pose.PitchDeg, Heading: t.pose.HeadingDeg}
 }
 
 func (t *Tools) clock() Result {
@@ -272,9 +262,9 @@ func (t *Tools) look(ctx context.Context) (Result, error) {
 	}, nil
 }
 
-func (t *Tools) moveHead(ctx context.Context, args map[string]any) (Result, error) {
+func (t *Tools) turnHead(ctx context.Context, args map[string]any) (Result, error) {
 	body := map[string]any{}
-	for key, name := range map[string]string{"pitch_deg": "pitch", "yaw_deg": "yaw"} {
+	for key, name := range map[string]string{"heading_deg": "heading", "pitch_deg": "pitch"} {
 		if v, ok := num(args[key]); ok {
 			body[name] = v * math.Pi / 180
 		}
@@ -284,8 +274,8 @@ func (t *Tools) moveHead(ctx context.Context, args map[string]any) (Result, erro
 	}
 	addDuration(body, args)
 
-	t.sense.ExpectMove("head/moveby", 1)
-	reply, err := t.client.Post(ctx, "/head/moveby", body)
+	t.sense.ExpectMove("turn", 1)
+	reply, err := t.client.Post(ctx, "/turn", body)
 	if err != nil {
 		return Result{}, err
 	}
@@ -392,9 +382,10 @@ func (t *Tools) state(ctx context.Context) (Result, error) {
 		if m.Torque {
 			out["torque_on"] = true
 		}
-		// The stewart legs are one rigid plate; their angles mean nothing to a
-		// reader that cannot solve the geometry, and they are most of the noise.
-		if len(m.Name) > 7 && m.Name[:7] == "stewart" {
+		// The stewart legs are one rigid plate and the torso is the machinery
+		// behind a heading: neither means anything to a reader that commands a
+		// gaze, and the legs are most of the noise.
+		if m.Name == "body_rotation" || len(m.Name) > 7 && m.Name[:7] == "stewart" {
 			continue
 		}
 		deg := m.Rad * 180 / math.Pi
@@ -423,9 +414,8 @@ func (t *Tools) reportMove(what string, reply Reply) Result {
 	if pose, ok := reply.Body["pose"].(map[string]any); ok {
 		rad := func(k string) float64 { v, _ := pose[k].(float64); return v }
 		t.pose = &poseState{
-			PitchDeg: round1(rad("pitch") * 180 / math.Pi),
-			YawDeg:   round1(rad("yaw") * 180 / math.Pi),
-			TorsoDeg: round1(rad("torso") * 180 / math.Pi),
+			PitchDeg:   round1(rad("pitch") * 180 / math.Pi),
+			HeadingDeg: round1(rad("heading") * 180 / math.Pi),
 		}
 		out["pose"] = t.pose
 	}
