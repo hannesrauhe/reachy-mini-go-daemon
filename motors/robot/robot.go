@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/hannesrauhe/goreachable/motors/dxl"
+	"github.com/hannesrauhe/goreachable/motors/kin"
 )
 
 // XL330 control-table registers (reference/rustypot/src/servo/dynamixel/xl330.rs).
@@ -88,6 +89,8 @@ type Robot struct {
 	bus    regBus
 	limits map[byte]angleLimit
 	maxVel uint32 // profile velocity cap; duration is the speed knob of every move
+	k      *kin.Kin
+	kinErr error
 }
 
 func Open(path string) (*Robot, error) {
@@ -117,7 +120,8 @@ func openBus(b regBus) *Robot {
 	for id, l := range defaultLimits {
 		limits[id] = l
 	}
-	return &Robot{bus: b, limits: limits, maxVel: DefaultMaxVelocity}
+	k, kerr := kin.New()
+	return &Robot{bus: b, limits: limits, maxVel: DefaultMaxVelocity, k: k, kinErr: kerr}
 }
 
 // DefaultMaxVelocity is the profile velocity cap MoveRad starts with.

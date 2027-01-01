@@ -62,7 +62,15 @@ func (f *fake) PresentPosition(id byte) (int32, error) {
 	return f.present[id], nil
 }
 
-func (f *fake) HeadMove(q [7]float64, duration time.Duration) ([]robot.Nudge, error) {
+func (f *fake) HeadMove(pose kin.Mat4, bodyYaw float64, duration time.Duration) ([7]float64, []robot.Nudge, error) {
+	k, err := kin.New()
+	if err != nil {
+		return [7]float64{}, nil, err
+	}
+	q, err := k.IKSafe(pose, bodyYaw, robot.MaxRelYaw, robot.MaxBodyYaw)
+	if err != nil {
+		return [7]float64{}, nil, err
+	}
 	f.headMoved = append(f.headMoved, q)
 	f.headInterp = duration
 	if f.block != nil {
@@ -71,7 +79,13 @@ func (f *fake) HeadMove(q [7]float64, duration time.Duration) ([]robot.Nudge, er
 		}
 		<-f.block
 	}
-	return nil, nil
+	return q, nil, nil
+}
+
+func (f *fake) SleepMove(duration time.Duration) ([7]float64, []robot.Nudge, error) {
+	f.headMoved = append(f.headMoved, robot.SleepJoints)
+	f.headInterp = duration
+	return robot.SleepJoints, nil, nil
 }
 
 func (f *fake) HeadResidual(q [7]float64) (int32, error) {

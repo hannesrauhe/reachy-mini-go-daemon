@@ -1,6 +1,12 @@
 package robot
 
-import "time"
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/hannesrauhe/goreachable/motors/kin"
+)
 
 // Head motion: the 6-DOF Stewart platform (legs 11-16) plus body yaw (10).
 // The legs are rigidly coupled, so they are only ever commanded together as a
@@ -90,40 +96,89 @@ func (r *Robot) headEngage() ([7]float64, []Nudge, error) {
 // few ticks of the last.
 const defaultHeadStep = 20 * time.Millisecond
 
-// HeadMove glides the head to q over duration, writing interpolated goals every
-// 20 ms. The legs drive one rigid plate, so a single large goal would let them
-// move at different rates and bind; fine steps keep every intermediate near a
-// valid pose. duration is the speed control, so the profile velocity is the
-// robot-wide cap, high enough to track the ramp rather than lag it. Every goal
-// is clamped in range.
-func (r *Robot) HeadMove(q [7]float64, duration time.Duration) ([]Nudge, error) {
-	step := defaultHeadStep
+// SleepJoints is the measured limp rest pose [yaw, j1..j6], where the head
+// settles under gravity with torque off. Holding it costs almost no torque, so
+// cutting torque does not let the head drop. It is measured, not solved: rod
+// flex and joint slop put it a few millimetres outside the rigid model, which
+// the flex absorbs. It is the one joint vector this package commands directly.
+var SleepJoints = [7]float64{0, -0.8038, 1.2011, -0.3805, 0.336, -1.1697, 0.7271}
+
+// Vendor yaw limits, from the official engine's inverse_kinematics_safe: a
+// single move turns the torso at most MaxRelYaw, the torso never exceeds
+// MaxBodyYaw from neutral. HeadMove enforces them; there is no override, the
+// harness has no opt-out.
+const (
+	MaxRelYaw  = 65 * math.Pi / 180
+	MaxBodyYaw = 160 * math.Pi / 180
+)
+
+// HeadMove glides the head to pose over duration, solving IK internally so the
+// joint vector is consistent by construction. bodyYaw is clamped vendor-style
+// before solving. A pose whose solution is unreachable, or pushes any leg past
+// its firmware range, is refused before anything is written. It returns the
+// joints commanded, which a caller may report or measure against.
+func (r *Robot) HeadMove(pose kin.Mat4, bodyYaw float64, duration time.Duration) ([7]float64, []Nudge, error) {
+	r.mu.Lock()
+	k, kerr := r.k, r.kinErr
+	r.mu.Unlock()
+	if kerr != nil {
+		return [7]float64{}, nil, kerr
+	}
+	q, err := k.IKSafe(pose, bodyYaw, MaxRelYaw, MaxBodyYaw)
+	if err != nil {
+		return [7]float64{}, nil, err
+	}
+	nudges, err := r.headMoveJoints(q, duration)
+	return q, nudges, err
+}
+
+// SleepMove glides the head to SleepJoints, the measured rest pose.
+func (r *Robot) SleepMove(duration time.Duration) ([7]float64, []Nudge, error) {
+	nudges, err := r.headMoveJoints(SleepJoints, duration)
+	return SleepJoints, nudges, err
+}
+
+// headMoveJoints glides to a joint vector, refusing it if any leg's goal lies
+// past its firmware range: clamping one leg mid-glide would bend a consistent
+// vector into a binding one. Start and end in range make every interpolated
+// step valid, so the ramp needs no clamping.
+func (r *Robot) headMoveJoints(q [7]float64, duration time.Duration) ([]Nudge, error) {
+	lim, err := r.headLimits()
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range HeadIDs {
+		if t := RadToTicks(q[i]); t < lim[i].min || t > lim[i].max {
+			name, _ := MotorName(id)
+			return nil, fmt.Errorf("robot: %s goal %+.3f rad is outside its range", name, q[i])
+		}
+	}
 	present, nudges, err := r.headEngage()
 	if err != nil {
 		return nudges, err
 	}
-	lim, err := r.headLimits()
-	if err != nil {
-		return nudges, err
+	// Ramp from the synced goals, not the raw measurement: a limp leg resting
+	// out of range was just pulled in, and the glide starts from there.
+	for i := range present {
+		present[i] = TicksToRad(clampTicks(RadToTicks(present[i]), lim[i].min, lim[i].max))
 	}
-	n := int(duration / step)
+	n := int(duration / defaultHeadStep)
 	if n < 1 {
 		n = 1
 	}
-	t := time.NewTicker(step)
+	t := time.NewTicker(defaultHeadStep)
 	defer t.Stop()
 	for k := 1; k <= n; k++ {
 		f := float64(k) / float64(n)
 		for i, id := range HeadIDs {
-			goal := clampTicks(RadToTicks(present[i]+(q[i]-present[i])*f), lim[i].min, lim[i].max)
-			if err := r.GotoTicks(id, goal); err != nil {
+			if err := r.GotoTicks(id, RadToTicks(present[i]+(q[i]-present[i])*f)); err != nil {
 				return nudges, err
 			}
 		}
 		<-t.C
 	}
 	for i, id := range HeadIDs {
-		if err := r.GotoTicks(id, clampTicks(RadToTicks(q[i]), lim[i].min, lim[i].max)); err != nil {
+		if err := r.GotoTicks(id, RadToTicks(q[i])); err != nil {
 			return nudges, err
 		}
 	}

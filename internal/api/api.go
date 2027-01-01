@@ -29,7 +29,8 @@ type Actuator interface {
 	MoveRad(id byte, rad float64, duration time.Duration) (time.Duration, error)
 	WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error)
 	HeadPresent() ([7]float64, error)
-	HeadMove(q [7]float64, duration time.Duration) ([]robot.Nudge, error)
+	HeadMove(pose kin.Mat4, bodyYaw float64, duration time.Duration) ([7]float64, []robot.Nudge, error)
+	SleepMove(duration time.Duration) ([7]float64, []robot.Nudge, error)
 	HeadResidual(q [7]float64) (int32, error)
 }
 
@@ -467,10 +468,8 @@ func (s *Server) handleAntennaTorque(w http.ResponseWriter, req *http.Request) {
 	fmt.Fprintln(w, "ok")
 }
 
-// Body-yaw limits, matching the Python engine's inverse_kinematics_safe.
+// Body-yaw limits live in the library (robot.MaxRelYaw, robot.MaxBodyYaw).
 const (
-	maxRelYaw   = 65 * math.Pi / 180
-	maxBodyYaw  = 160 * math.Pi / 180
 	maxHeadStep = 2.0 // rad; refuse a command that moves any leg further
 	maxDuration = 10 * time.Second
 )
@@ -497,10 +496,11 @@ type headRequest struct {
 	Duration float64  `json:"duration"`
 }
 
-// handleHeadGoto moves the whole head to an absolute pose. The command is the
-// closed-form IK of the requested pose; FK is never used to decide the move, so
-// the branch ambiguity in FK cannot cause a wrong command. A per-leg delta guard
-// refuses targets that would swing any leg more than maxHeadStep from where it is.
+// handleHeadGoto moves the whole head to an absolute pose. The library solves
+// IK inside HeadMove, so the commanded joints are consistent by construction;
+// the daemon solves it once more only to run the swing guard before committing.
+// A per-leg delta guard refuses targets that would swing any leg more than
+// maxHeadStep from where it is.
 func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	if s.robot == nil {
 		http.Error(w, "no robot", http.StatusConflict)
@@ -539,7 +539,7 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	pose := kin.PoseXYZRPY(body.X, body.Y, body.Z, body.Roll, body.Pitch, body.Yaw)
-	q, err := k.IKSafe(pose, bodyYaw, maxRelYaw, maxBodyYaw)
+	want, err := k.IKSafe(pose, bodyYaw, robot.MaxRelYaw, robot.MaxBodyYaw)
 	if errors.Is(err, kin.ErrUnreachable) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -548,13 +548,15 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if worst, bad := maxLegDelta(present, q); bad {
+	if worst, bad := maxLegDelta(present, want); bad {
 		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f); command a closer pose", worst, maxHeadStep), http.StatusConflict)
 		return
 	}
 
-	goal := &headPose{pose: pose, bodyYaw: q[0]}
-	nudges, residual, teff, moved := s.moveTo(w, "head/goto", q, goal, d)
+	goal := &headPose{pose: pose, bodyYaw: want[0]}
+	q, nudges, residual, teff, moved := s.moveTo(w, "head/goto", goal, d, func() ([7]float64, []robot.Nudge, error) {
+		return s.robot.HeadMove(pose, bodyYaw, d)
+	})
 	if !moved {
 		return
 	}
@@ -615,7 +617,7 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 	if body.BodyYaw != nil {
 		bodyYaw += *body.BodyYaw
 	}
-	q, err := k.IKSafe(target, bodyYaw, maxRelYaw, maxBodyYaw)
+	want, err := k.IKSafe(target, bodyYaw, robot.MaxRelYaw, robot.MaxBodyYaw)
 	if errors.Is(err, kin.ErrUnreachable) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -624,13 +626,15 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if worst, bad := maxLegDelta(present, q); bad {
+	if worst, bad := maxLegDelta(present, want); bad {
 		http.Error(w, fmt.Sprintf("target swings a leg %.2f rad (cap %.2f); command a smaller delta", worst, maxHeadStep), http.StatusConflict)
 		return
 	}
 
-	goal := &headPose{pose: target, bodyYaw: q[0]}
-	nudges, residual, teff, moved := s.moveTo(w, "head/moveby", q, goal, d)
+	goal := &headPose{pose: target, bodyYaw: want[0]}
+	q, nudges, residual, teff, moved := s.moveTo(w, "head/moveby", goal, d, func() ([7]float64, []robot.Nudge, error) {
+		return s.robot.HeadMove(target, bodyYaw, d)
+	})
 	if !moved {
 		return
 	}
@@ -642,30 +646,29 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, headReport(q, present, after, nudges, residual, teff, goal))
 }
 
-// moveTo glides the head to q over dur and waits for it to come to rest, writing
+// moveTo glides the head with glide and waits for it to come to rest, writing
 // the failure response itself: a bus error, or 504 when the head is still
-// travelling at the deadline. moved=false means the caller must return. The glide
-// is the clock, so dur is the effective duration; the profile velocity is pinned
-// high so the legs track the ramp rather than lag it. A head sagging a few ticks
-// under gravity is at rest, and the caller decides whether that is close enough.
-// goal is the pose q was solved for, remembered as the base of the next relative
-// move; nil for a goal that is not an IK solution.
-func (s *Server) moveTo(w http.ResponseWriter, kind string, q [7]float64, goal *headPose, dur time.Duration) ([]robot.Nudge, int32, time.Duration, bool) {
+// travelling at the deadline. moved=false means the caller must return. The
+// glide is the clock, so dur is the effective duration. A head sagging a few
+// ticks under gravity is at rest, and the caller decides whether that is close
+// enough. goal is the pose q was solved for, remembered as the base of the next
+// relative move; nil for a goal that is not an IK solution.
+func (s *Server) moveTo(w http.ResponseWriter, kind string, goal *headPose, dur time.Duration, glide func() ([7]float64, []robot.Nudge, error)) ([7]float64, []robot.Nudge, int32, time.Duration, bool) {
 	if dur <= 0 {
 		dur = s.cfg.DefaultDuration
+	}
+	s.watch.powered(robot.HeadIDs[:]...)
+	q, nudges, err := glide()
+	if err != nil {
+		s.headGoal = nil
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return q, nil, 0, dur, false
 	}
 	goals := make(map[byte]float64, len(robot.HeadIDs))
 	for i, id := range robot.HeadIDs {
 		goals[id] = q[i]
 	}
-	s.watch.powered(robot.HeadIDs[:]...)
 	s.watch.command(kind, goals, dur)
-	nudges, err := s.robot.HeadMove(q, dur)
-	if err != nil {
-		s.headGoal = nil
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return nil, 0, dur, false
-	}
 	// The glide is done, so the head is commanded to q whatever the settle wait
 	// reports, and a later relative move must build on q rather than on the pose
 	// before it.
@@ -673,7 +676,7 @@ func (s *Server) moveTo(w http.ResponseWriter, kind string, q [7]float64, goal *
 	residual, atRest, err := s.waitRest(q, s.cfg.settleDeadline())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return nudges, 0, dur, false
+		return q, nudges, 0, dur, false
 	}
 	if !atRest && residual > settleTol {
 		rep := map[string]any{
@@ -684,9 +687,9 @@ func (s *Server) moveTo(w http.ResponseWriter, kind string, q [7]float64, goal *
 			rep["pose"] = poseReport(goal.pose, q[0])
 		}
 		writeJSONStatus(w, http.StatusGatewayTimeout, rep)
-		return nudges, residual, dur, false
+		return q, nudges, residual, dur, false
 	}
-	return nudges, residual, dur, true
+	return q, nudges, residual, dur, true
 }
 
 // waitRest polls until the residual stops changing (the head is at rest, possibly
@@ -738,13 +741,12 @@ func poseReport(pose kin.Mat4, torso float64) map[string]any {
 	return map[string]any{"pitch": p, "yaw": y, "torso": torso}
 }
 
-// Predefined poses. Sleep's legs are the measured limp rest pose rather than
-// the official daemon's: holding that pose costs almost no torque, so cutting
+// Predefined poses. Sleep's legs are the measured limp rest pose, owned by the
+// library (robot.SleepJoints): holding it costs almost no torque, so cutting
 // torque no longer lets the head drop the few degrees the preloaded official
 // pose sprang back by. Home is the neutral IK solution and is computed.
 // Antennas are [right, left].
 var (
-	sleepJoints   = [7]float64{0, -0.8038, 1.2011, -0.3805, 0.336, -1.1697, 0.7271}
 	sleepAntennas = [2]float64{-2.9, 2.9}
 	homeAntennas  = [2]float64{-0.1745, 0.1745}
 )
@@ -815,7 +817,9 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	goal := &headPose{pose: kin.Identity()}
-	nudges, residual, teff, moved := s.moveTo(w, "home", home, goal, d)
+	q, nudges, residual, teff, moved := s.moveTo(w, "home", goal, d, func() ([7]float64, []robot.Nudge, error) {
+		return s.robot.HeadMove(kin.Identity(), 0, d)
+	})
 	if !moved {
 		return
 	}
@@ -831,7 +835,7 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, headReport(home, before, after, nudges, residual, teff, goal))
+	writeJSON(w, headReport(q, before, after, nudges, residual, teff, goal))
 }
 
 // handleSleep lies the robot down and cuts torque, leaving it limp like a fresh
@@ -859,7 +863,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var home [7]float64
-	if _, bad := maxLegDelta(before, sleepJoints); bad {
+	if _, bad := maxLegDelta(before, robot.SleepJoints); bad {
 		home, err = homeJoints()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -882,7 +886,9 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	}()
 
 	if home != ([7]float64{}) {
-		if _, _, _, moved := s.moveTo(w, "sleep", home, &headPose{pose: kin.Identity()}, d); !moved {
+		if _, _, _, _, moved := s.moveTo(w, "sleep", &headPose{pose: kin.Identity()}, d, func() ([7]float64, []robot.Nudge, error) {
+			return s.robot.HeadMove(kin.Identity(), 0, d)
+		}); !moved {
 			return
 		}
 		before, err = s.robot.HeadPresent()
@@ -891,9 +897,11 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	// The sleep pose is copied verbatim rather than solved, so it is not a pose a
+	// The sleep pose is measured rather than solved, so it is not a pose a
 	// relative move can build on.
-	nudges, residual, teff, moved := s.moveTo(w, "sleep", sleepJoints, nil, d)
+	q, nudges, residual, teff, moved := s.moveTo(w, "sleep", nil, d, func() ([7]float64, []robot.Nudge, error) {
+		return s.robot.SleepMove(d)
+	})
 	if !moved {
 		return
 	}
@@ -907,7 +915,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	out := headReport(sleepJoints, before, after, nudges, residual, teff, nil)
+	out := headReport(q, before, after, nudges, residual, teff, nil)
 	out["torque_on"] = false
 	if late != "" {
 		out["antenna_warning"] = late + " stopped short of its folded goal"

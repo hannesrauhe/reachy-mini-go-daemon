@@ -5,7 +5,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"math"
 	"os"
 	"time"
 
@@ -55,20 +54,6 @@ func main() {
 	defer r.Close()
 	r.SetMaxVelocity(uint32(*maxVel))
 
-	var k *kin.Kin
-	var home [7]float64
-	if wantHead {
-		var err error
-		if k, err = kin.New(); err != nil {
-			fmt.Fprintln(os.Stderr, "kinematics:", err)
-			os.Exit(1)
-		}
-		if home, err = homeJoints(k); err != nil {
-			fmt.Fprintln(os.Stderr, "home pose:", err)
-			os.Exit(1)
-		}
-	}
-
 	ids := make([]byte, 0, 9)
 	if wantAnt {
 		ids = append(ids, 17, 18)
@@ -87,7 +72,7 @@ func main() {
 		fmt.Printf("%-14s %4d %4d %4d\n", m.Name, p, i, d)
 	}
 
-	steps := []step{{"home", func() error { return goHome(r, home, *dur, wantAnt, wantHead) }}}
+	steps := []step{{"home", func() error { return goHome(r, *dur, wantAnt, wantHead) }}}
 	if wantAnt {
 		steps = append(steps,
 			step{"antennas up", func() error { return moveAntennas(r, homeRight-0.5, homeLeft+0.5, *dur) }},
@@ -95,11 +80,26 @@ func main() {
 			step{"antennas neutral", func() error { return moveAntennas(r, homeRight, homeLeft, *dur) }})
 	}
 	if wantHead {
+		head := func(name string, pose kin.Mat4, yaw float64) step {
+			return step{name, func() error {
+				_, _, err := r.HeadMove(pose, yaw, *dur)
+				return err
+			}}
+		}
 		steps = append(steps,
-			step{"head yaw left", func() error { return moveHeadYaw(r, k, 0.6, *dur) }},
-			step{"head pitch up", func() error { return moveHeadPitch(r, k, 0.3, *dur) }})
+			head("yaw left", kin.Identity(), 0.6),
+			head("yaw right", kin.Identity(), -0.6),
+			head("pitch up", kin.PoseXYZRPY(0, 0, 0, 0, 0.3, 0), 0),
+			head("pitch down", kin.PoseXYZRPY(0, 0, 0, 0, -0.3, 0), 0),
+			head("roll left", kin.PoseXYZRPY(0, 0, 0, 0.2, 0, 0), 0),
+			head("roll right", kin.PoseXYZRPY(0, 0, 0, -0.2, 0, 0), 0),
+			head("lean forward", kin.PoseXYZRPY(0.02, 0, 0, 0, 0, 0), 0),
+			head("lean back", kin.PoseXYZRPY(-0.02, 0, 0, 0, 0, 0), 0),
+			head("lean side", kin.PoseXYZRPY(0, 0.02, 0, 0, 0, 0), 0),
+			head("corner", kin.PoseXYZRPY(0.02, 0.02, 0, 0.15, 0.15, 0.4), 0),
+		)
 	}
-	steps = append(steps, step{"home", func() error { return goHome(r, home, *dur, wantAnt, wantHead) }})
+	steps = append(steps, step{"home", func() error { return goHome(r, *dur, wantAnt, wantHead) }})
 
 	for _, s := range steps {
 		fmt.Printf("\n== %s ==\n", s.name)
@@ -117,22 +117,14 @@ type step struct {
 	run  func() error
 }
 
-func homeJoints(k *kin.Kin) ([7]float64, error) {
-	q, err := k.IK(kin.PoseXYZRPY(0, 0, 0, 0, 0, 0), 0)
-	if err != nil {
-		return [7]float64{}, err
-	}
-	return [7]float64{0, q[0], q[1], q[2], q[3], q[4], q[5]}, nil
-}
-
-func goHome(r *robot.Robot, home [7]float64, dur time.Duration, ant, head bool) error {
+func goHome(r *robot.Robot, dur time.Duration, ant, head bool) error {
 	if ant {
 		if err := moveAntennas(r, homeRight, homeLeft, dur); err != nil {
 			return err
 		}
 	}
 	if head {
-		_, err := r.HeadMove(home, dur)
+		_, _, err := r.HeadMove(kin.Identity(), 0, dur)
 		return err
 	}
 	return nil
@@ -155,24 +147,6 @@ func moveAntennas(r *robot.Robot, right, left float64, dur time.Duration) error 
 	_, _ = r.WaitSettled(17, settleTol, teff+3*time.Second)
 	_, _ = r.WaitSettled(18, settleTol, teff+3*time.Second)
 	return nil
-}
-
-func moveHeadYaw(r *robot.Robot, k *kin.Kin, yaw float64, dur time.Duration) error {
-	q, err := k.IKSafe(kin.Identity(), yaw, 65*math.Pi/180, 160*math.Pi/180)
-	if err != nil {
-		return err
-	}
-	_, err = r.HeadMove(q, dur)
-	return err
-}
-
-func moveHeadPitch(r *robot.Robot, k *kin.Kin, pitch float64, dur time.Duration) error {
-	q6, err := k.IK(kin.PoseXYZRPY(0, 0, 0, 0, pitch, 0), 0)
-	if err != nil {
-		return err
-	}
-	_, err = r.HeadMove([7]float64{0, q6[0], q6[1], q6[2], q6[3], q6[4], q6[5]}, dur)
-	return err
 }
 
 // diagnose watches every motor for hold and counts velocity sign reversals: a
