@@ -554,7 +554,7 @@ func (s *Server) handleHeadGoto(w http.ResponseWriter, req *http.Request) {
 	}
 
 	goal := &headPose{pose: pose, bodyYaw: want[0]}
-	q, nudges, residual, teff, moved := s.moveTo(w, "head/goto", goal, d, func() ([7]float64, []robot.Nudge, error) {
+	q, nudges, residual, teff, moved := s.moveTo(w, "head/goto", want, goal, d, func() ([7]float64, []robot.Nudge, error) {
 		return s.robot.HeadMove(pose, bodyYaw, d)
 	})
 	if !moved {
@@ -632,7 +632,7 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 	}
 
 	goal := &headPose{pose: target, bodyYaw: want[0]}
-	q, nudges, residual, teff, moved := s.moveTo(w, "head/moveby", goal, d, func() ([7]float64, []robot.Nudge, error) {
+	q, nudges, residual, teff, moved := s.moveTo(w, "head/moveby", want, goal, d, func() ([7]float64, []robot.Nudge, error) {
 		return s.robot.HeadMove(target, bodyYaw, d)
 	})
 	if !moved {
@@ -652,23 +652,25 @@ func (s *Server) handleHeadMoveBy(w http.ResponseWriter, req *http.Request) {
 // glide is the clock, so dur is the effective duration. A head sagging a few
 // ticks under gravity is at rest, and the caller decides whether that is close
 // enough. goal is the pose q was solved for, remembered as the base of the next
-// relative move; nil for a goal that is not an IK solution.
-func (s *Server) moveTo(w http.ResponseWriter, kind string, goal *headPose, dur time.Duration, glide func() ([7]float64, []robot.Nudge, error)) ([7]float64, []robot.Nudge, int32, time.Duration, bool) {
+// relative move; nil for a goal that is not an IK solution. want is the joint
+// vector the glide is expected to command, announced before the glide so a
+// watcher's claim on its own move has not expired by the time it lands.
+func (s *Server) moveTo(w http.ResponseWriter, kind string, want [7]float64, goal *headPose, dur time.Duration, glide func() ([7]float64, []robot.Nudge, error)) ([7]float64, []robot.Nudge, int32, time.Duration, bool) {
 	if dur <= 0 {
 		dur = s.cfg.DefaultDuration
 	}
+	goals := make(map[byte]float64, len(robot.HeadIDs))
+	for i, id := range robot.HeadIDs {
+		goals[id] = want[i]
+	}
 	s.watch.powered(robot.HeadIDs[:]...)
+	s.watch.command(kind, goals, dur)
 	q, nudges, err := glide()
 	if err != nil {
 		s.headGoal = nil
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return q, nil, 0, dur, false
 	}
-	goals := make(map[byte]float64, len(robot.HeadIDs))
-	for i, id := range robot.HeadIDs {
-		goals[id] = q[i]
-	}
-	s.watch.command(kind, goals, dur)
 	// The glide is done, so the head is commanded to q whatever the settle wait
 	// reports, and a later relative move must build on q rather than on the pose
 	// before it.
@@ -817,7 +819,7 @@ func (s *Server) handleHome(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	goal := &headPose{pose: kin.Identity()}
-	q, nudges, residual, teff, moved := s.moveTo(w, "home", goal, d, func() ([7]float64, []robot.Nudge, error) {
+	q, nudges, residual, teff, moved := s.moveTo(w, "home", home, goal, d, func() ([7]float64, []robot.Nudge, error) {
 		return s.robot.HeadMove(kin.Identity(), 0, d)
 	})
 	if !moved {
@@ -886,7 +888,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	}()
 
 	if home != ([7]float64{}) {
-		if _, _, _, _, moved := s.moveTo(w, "sleep", &headPose{pose: kin.Identity()}, d, func() ([7]float64, []robot.Nudge, error) {
+		if _, _, _, _, moved := s.moveTo(w, "sleep", home, &headPose{pose: kin.Identity()}, d, func() ([7]float64, []robot.Nudge, error) {
 			return s.robot.HeadMove(kin.Identity(), 0, d)
 		}); !moved {
 			return
@@ -899,7 +901,7 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	}
 	// The sleep pose is measured rather than solved, so it is not a pose a
 	// relative move can build on.
-	q, nudges, residual, teff, moved := s.moveTo(w, "sleep", nil, d, func() ([7]float64, []robot.Nudge, error) {
+	q, nudges, residual, teff, moved := s.moveTo(w, "sleep", robot.SleepJoints, nil, d, func() ([7]float64, []robot.Nudge, error) {
 		return s.robot.SleepMove(d)
 	})
 	if !moved {

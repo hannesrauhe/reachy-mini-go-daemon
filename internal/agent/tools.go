@@ -49,6 +49,7 @@ type Tools struct {
 	log      *log.Logger
 	lookWide int
 	started  time.Time
+	calls    *CallLog
 
 	pose *poseState
 }
@@ -191,6 +192,9 @@ func glide() map[string]any {
 // Run dispatches one call. An error here is a real fault; a refused move comes
 // back as a Result carrying the daemon's own explanation.
 func (t *Tools) Run(ctx context.Context, name string, args map[string]any) (Result, error) {
+	if err := t.calls.Record(name, args); err != nil && t.log != nil {
+		t.log.Printf("call log: %v", err)
+	}
 	switch name {
 	case "observe":
 		return t.observe(args), nil

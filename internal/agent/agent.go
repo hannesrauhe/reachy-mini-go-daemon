@@ -58,6 +58,7 @@ func New(cfg Config, logger *log.Logger) *Agent {
 	sense := NewSense(client, cfg, logger)
 	memory := NewMemory(cfg.MemorySlots)
 	tools := NewTools(client, sense, observed, spoken, memory, logger, cfg.LookWidth)
+	tools.calls = OpenCallLog(cfg.LogDir)
 
 	a := &Agent{cfg: cfg, client: client, observed: observed, spoken: spoken, sense: sense,
 		memory: memory, tools: tools, log: logger, llm: NewLLM(cfg)}
