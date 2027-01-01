@@ -1,2 +1,3 @@
 reference/
 .env
+tools/__pycache__
