@@ -18,8 +18,7 @@ func main() {
 	camera := flag.String("camera", "", "camera device to serve at /camera/*, empty to disable it")
 
 	def := api.DefaultConfig()
-	velocityMin := flag.Uint64("velocity-min", uint64(def.VelocityMin), "slowest profile velocity, motor units")
-	velocityMax := flag.Uint64("velocity-max", uint64(def.VelocityMax), "fastest profile velocity, motor units")
+	velocityMax := flag.Uint64("velocity-max", uint64(def.VelocityMax), "cap on the profile velocity duration derives, motor units")
 	poseDuration := flag.Duration("duration", def.DefaultDuration, "move duration when a request omits one")
 	tolerance := flag.Float64("settle-tolerance", def.SettleTolerance, "multiplier on a move's expected travel time")
 	settleAllowance := flag.Duration("settle-allowance", def.SettleAllowance, "time allowed for a motor to come to rest after arriving")
@@ -32,7 +31,6 @@ func main() {
 	flag.Parse()
 
 	cfg := api.Config{
-		VelocityMin:     uint32(*velocityMin),
 		VelocityMax:     uint32(*velocityMax),
 		DefaultDuration: *poseDuration,
 		SettleTolerance: *tolerance,
@@ -57,6 +55,7 @@ func main() {
 		}
 		defer r.Close()
 		log.Printf("motor bus open on %s", *serial)
+		r.SetMaxVelocity(cfg.VelocityMax)
 	}
 
 	var act api.Actuator

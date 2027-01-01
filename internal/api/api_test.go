@@ -22,19 +22,17 @@ type fake struct {
 	present         map[byte]int32
 	headPresent     [7]float64
 	headMoved       [][7]float64
-	headVel         uint32
 	headInterp      time.Duration
 	headResidual    int32
 	headResidualSeq []int32
-	block           chan struct{} // when set, HeadMoveInterp waits for a send
+	block           chan struct{} // when set, HeadMove waits for a send
 	started         chan struct{} // signals that a blocked move has begun
 }
 
 type move struct {
-	id    byte
-	rad   float64
-	vel   uint32
-	accel uint32
+	id  byte
+	rad float64
+	vel uint32
 }
 
 type torqueCmd struct {
@@ -64,9 +62,8 @@ func (f *fake) PresentPosition(id byte) (int32, error) {
 	return f.present[id], nil
 }
 
-func (f *fake) HeadMoveInterp(q [7]float64, velocity, acceleration uint32, duration, step time.Duration) ([]robot.Nudge, error) {
+func (f *fake) HeadMove(q [7]float64, duration time.Duration) ([]robot.Nudge, error) {
 	f.headMoved = append(f.headMoved, q)
-	f.headVel = velocity
 	f.headInterp = duration
 	if f.block != nil {
 		if f.started != nil {
@@ -86,9 +83,17 @@ func (f *fake) HeadResidual(q [7]float64) (int32, error) {
 	return f.headResidual, nil
 }
 
-func (f *fake) MoveRad(id byte, rad float64, velocity, acceleration uint32) error {
-	f.moved = append(f.moved, move{id, rad, velocity, acceleration})
-	return nil
+func (f *fake) MoveRad(id byte, rad float64, duration time.Duration) (time.Duration, error) {
+	present := f.present[id]
+	for i := len(f.moved) - 1; i >= 0; i-- {
+		if f.moved[i].id == id {
+			present = robot.RadToTicks(f.moved[i].rad)
+			break
+		}
+	}
+	vel, teff := robot.ProfileVelocity(math.Abs(rad-robot.TicksToRad(present)), duration, robot.DefaultMaxVelocity)
+	f.moved = append(f.moved, move{id, rad, vel})
+	return teff, nil
 }
 
 func (f *fake) WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error) {
@@ -249,7 +254,7 @@ func TestBodyMoveDerivesVelocity(t *testing.T) {
 	}
 }
 
-// TestBodyMoveClampsSlowRequest: a duration slower than velocity-min allows
+// TestBodyMoveClampsSlowRequest: a duration slower than one velocity unit allows
 // falls back silently to the slowest speed, and the response says what it took.
 func TestBodyMoveClampsSlowRequest(t *testing.T) {
 	f := &fake{settledAt: robot.RadToTicks(0.3), present: map[byte]int32{bodyID: robot.RadToTicks(0)}}
@@ -432,9 +437,6 @@ func TestHeadGotoInterp(t *testing.T) {
 	if f.headInterp != 2*time.Second {
 		t.Fatalf("duration not passed to interp: %v", f.headInterp)
 	}
-	if f.headVel != DefaultConfig().VelocityMax {
-		t.Fatalf("glide must track the ramp at max velocity, got %d", f.headVel)
-	}
 	var out map[string]any
 	if err := json.Unmarshal([]byte(body), &out); err != nil {
 		t.Fatal(err)
@@ -559,7 +561,7 @@ func TestBusy(t *testing.T) {
 		code, _ := do(t, srv, "POST", "/head/goto", `{"z":0.02,"duration":2}`)
 		first <- code
 	}()
-	<-f.started // the move holds the lock inside HeadMoveInterp
+	<-f.started // the move holds the lock inside HeadMove
 
 	code, body := do(t, srv, "POST", "/head/goto", `{"z":0.01}`)
 	if code != http.StatusLocked {

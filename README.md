@@ -32,7 +32,7 @@ if err != nil {
 	panic(err)
 }
 defer r.Close()
-if err := r.MoveRad(10, 0.2, 20, 0); err != nil { // body yaw, 0.2 rad
+if _, err := r.MoveRad(10, 0.2, 2*time.Second); err != nil { // body yaw, 0.2 rad in 2 s
 	panic(err)
 }
 ```

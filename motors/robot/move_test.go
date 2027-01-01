@@ -39,7 +39,7 @@ func TestSafeAntennaWiggle(t *testing.T) {
 
 	// End where we started, even if an assertion below fails.
 	defer func() {
-		if err := r.MoveRad(antenna, TicksToRad(start), 20, 0); err != nil {
+		if _, err := r.MoveRad(antenna, TicksToRad(start), time.Second); err != nil {
 			t.Errorf("return: %v", err)
 			return
 		}
@@ -49,7 +49,7 @@ func TestSafeAntennaWiggle(t *testing.T) {
 
 	const delta = 0.2
 	goal := RadToTicks(TicksToRad(start) + delta)
-	if err := r.MoveRad(antenna, TicksToRad(start)+delta, 20, 0); err != nil {
+	if _, err := r.MoveRad(antenna, TicksToRad(start)+delta, time.Second); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,20 +67,45 @@ func newWatcher(p poller) *watcher {
 // goals it wrote are the truth about them.
 func (w *watcher) powered(ids ...byte) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	for _, id := range ids {
 		delete(w.limp, id)
 	}
-	w.mu.Unlock()
+	w.fanLocked(watchEvent{kind: "torque", body: w.torqueBody(ids)})
 }
 
 // setLimp puts motors back under observation, where their encoders are the only
 // evidence of where they are.
 func (w *watcher) setLimp(ids ...byte) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	for _, id := range ids {
 		w.limp[id] = true
 	}
-	w.mu.Unlock()
+	w.fanLocked(watchEvent{kind: "torque", body: w.torqueBody(ids)})
+}
+
+// torqueBody reports the watcher's model of which of the given motors hold
+// their position. A limp motor is polled, which is what makes it feel being
+// touched; this model is what the daemon acts on, so it is what a client shows.
+func (w *watcher) torqueBody(ids []byte) map[string]any {
+	motors := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		motors[strconv.Itoa(int(id))] = !w.limp[id]
+	}
+	return map[string]any{"t": stamp(time.Now()), "motors": motors}
+}
+
+// torqueAll is the model for every motor, sent when a client subscribes so it
+// can render without waiting for the next change.
+func (w *watcher) torqueAll() map[string]any {
+	ids := make([]byte, 0, len(robot.Motors))
+	for _, m := range robot.Motors {
+		ids = append(ids, m.ID)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.torqueBody(ids)
 }
 
 // command announces intent, which is what a client learns about a motor the
@@ -218,6 +244,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, req *http.Request) {
 	if body := s.watch.baseline(); body != nil {
 		sseEvent(w, "state", body)
 	}
+	sseEvent(w, "torque", s.watch.torqueAll())
 	flusher.Flush()
 
 	beat := time.NewTicker(watchBeat)

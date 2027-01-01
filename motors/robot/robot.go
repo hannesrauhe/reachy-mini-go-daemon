@@ -17,6 +17,9 @@ const (
 	RegMaxPositionLimit    uint16 = 48
 	RegMinPositionLimit    uint16 = 52
 	RegTorqueEnable        uint16 = 64
+	RegPositionDGain       uint16 = 80
+	RegPositionIGain       uint16 = 82
+	RegPositionPGain       uint16 = 84
 	RegProfileAcceleration uint16 = 108
 	RegProfileVelocity     uint16 = 112
 	RegGoalPosition        uint16 = 116
@@ -84,6 +87,7 @@ type Robot struct {
 	mu     sync.Mutex
 	bus    regBus
 	limits map[byte]angleLimit
+	maxVel uint32 // profile velocity cap; duration is the speed knob of every move
 }
 
 func Open(path string) (*Robot, error) {
@@ -91,7 +95,21 @@ func Open(path string) (*Robot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openBus(bus), nil
+	r := openBus(bus)
+	if err := r.applyDefaultGains(); err != nil {
+		bus.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+// The official daemon's position P gains (I=D=0), from its hardware_config.yaml.
+// Gains live in RAM and are lost on every power cycle; a stiffer P than this
+// makes a holding servo overshoot and hunt audibly. Open writes them.
+var defaultPGain = map[byte]uint16{
+	10: 200,                                              // body_rotation
+	11: 300, 12: 300, 13: 300, 14: 300, 15: 300, 16: 300, // stewart legs
+	17: 200, 18: 200, // antennas
 }
 
 func openBus(b regBus) *Robot {
@@ -99,7 +117,18 @@ func openBus(b regBus) *Robot {
 	for id, l := range defaultLimits {
 		limits[id] = l
 	}
-	return &Robot{bus: b, limits: limits}
+	return &Robot{bus: b, limits: limits, maxVel: DefaultMaxVelocity}
+}
+
+// DefaultMaxVelocity is the profile velocity cap MoveRad starts with.
+const DefaultMaxVelocity = 100
+
+// SetMaxVelocity caps the profile velocity derived from a move's duration, the
+// safety net against a duration short enough to demand full speed.
+func (r *Robot) SetMaxVelocity(v uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.maxVel = v
 }
 
 // Limit reports the angle range id is commanded in.
@@ -162,6 +191,47 @@ func (r *Robot) SetProfile(id byte, velocity, acceleration uint32) error {
 	return r.bus.WriteU32(id, RegProfileAcceleration, acceleration)
 }
 
+// PIDGains reads a motor's position PID gains. They live in RAM, so a power
+// cycle restores the factory values.
+func (r *Robot) PIDGains(id byte) (p, i, d uint16, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, err := r.bus.Read(id, RegPositionDGain, 6)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return uint16(b[4]) | uint16(b[5])<<8, uint16(b[2]) | uint16(b[3])<<8,
+		uint16(b[0]) | uint16(b[1])<<8, nil
+}
+
+// applyDefaultGains writes the official P gain to every motor that has one.
+func (r *Robot) applyDefaultGains() error {
+	for _, m := range Motors {
+		p, ok := defaultPGain[m.ID]
+		if !ok {
+			continue
+		}
+		if err := r.SetPIDGains(m.ID, p, 0, 0); err != nil {
+			return fmt.Errorf("%s: %w", m.Name, err)
+		}
+	}
+	return nil
+}
+
+// SetPIDGains overrides one motor's position PID gains. Open already wrote the
+// official values; reach for this only to deviate from them.
+func (r *Robot) SetPIDGains(id byte, p, i, d uint16) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.bus.Write(id, RegPositionPGain, []byte{byte(p), byte(p >> 8)}); err != nil {
+		return err
+	}
+	if err := r.bus.Write(id, RegPositionIGain, []byte{byte(i), byte(i >> 8)}); err != nil {
+		return err
+	}
+	return r.bus.Write(id, RegPositionDGain, []byte{byte(d), byte(d >> 8)})
+}
+
 func (r *Robot) PresentPosition(id byte) (int32, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -212,29 +282,67 @@ func (r *Robot) GoalTicks(id byte) (int32, error) {
 	return r.bus.ReadI32(id, RegGoalPosition)
 }
 
-// MoveRad moves one motor to an absolute angle, first syncing goal to present
-// so enabling torque cannot make it jump. Velocity/acceleration are profile caps.
-// The angle is served as close as the motor's limits allow. A limp motor can be
-// pushed outside them; sync and goal are clamped in, the measurement never is.
-func (r *Robot) MoveRad(id byte, rad float64, velocity, acceleration uint32) error {
-	if err := r.SetProfile(id, velocity, acceleration); err != nil {
-		return err
+// radPerSecPerUnit converts a Dynamixel profile-velocity unit to rad/s.
+const radPerSecPerUnit = 0.229 / 60 * 2 * math.Pi
+
+// ProfileVelocity picks the profile velocity that covers travel (rad) in dur,
+// capped at max, and the duration that velocity actually achieves. dur=0 means
+// as fast as the cap allows; a duration slower than the cap allows falls back
+// to the slowest speed, and the returned duration says what really happens.
+func ProfileVelocity(travel float64, dur time.Duration, max uint32) (uint32, time.Duration) {
+	if max < 1 {
+		max = 1
 	}
+	if travel <= 0 {
+		return max, 0
+	}
+	v := max
+	if dur > 0 {
+		v = uint32(math.Round(travel / dur.Seconds() / radPerSecPerUnit))
+		if v < 1 {
+			v = 1
+		}
+		if v > max {
+			v = max
+		}
+	}
+	teff := time.Duration(travel / (float64(v) * radPerSecPerUnit) * float64(time.Second))
+	return v, teff
+}
+
+// MoveRad moves one motor to an absolute angle over duration, first syncing goal
+// to present so enabling torque cannot make it jump. The profile velocity is
+// derived from the travel and duration, capped by SetMaxVelocity; the returned
+// duration is what that cap achieves. The angle is served as close as the
+// motor's limits allow. A limp motor can be pushed outside them; sync and goal
+// are clamped in, the measurement never is.
+func (r *Robot) MoveRad(id byte, rad float64, duration time.Duration) (time.Duration, error) {
+	r.mu.Lock()
+	maxVel := r.maxVel
+	r.mu.Unlock()
 	present, err := r.PresentPosition(id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	min, max, err := r.PositionLimits(id)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	goal := clampTicks(RadToTicks(r.clampRad(id, rad)), min, max)
+	vel, teff := ProfileVelocity(math.Abs(TicksToRad(goal)-TicksToRad(present)), duration, maxVel)
+	if err := r.SetProfile(id, vel, 0); err != nil {
+		return 0, err
 	}
 	if err := r.GotoTicks(id, clampTicks(present, min, max)); err != nil {
-		return err
+		return 0, err
 	}
 	if err := r.SetTorque(id, true); err != nil {
-		return err
+		return 0, err
 	}
-	return r.GotoTicks(id, clampTicks(RadToTicks(r.clampRad(id, rad)), min, max))
+	if err := r.GotoTicks(id, goal); err != nil {
+		return 0, err
+	}
+	return teff, nil
 }
 
 // State is one motor's report for the REST API.

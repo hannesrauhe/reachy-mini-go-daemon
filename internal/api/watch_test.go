@@ -121,6 +121,22 @@ func (s *stream) next(t *testing.T) frame {
 	}
 }
 
+// nextKind returns the next event of the given kind. Torque events are
+// skipped: every move powers what it drives, so they arrive beside the
+// command events these tests read.
+func (s *stream) nextKind(t *testing.T, kind string) frame {
+	t.Helper()
+	for {
+		ev := s.next(t)
+		if ev.kind == kind {
+			return ev
+		}
+		if ev.kind != "torque" {
+			t.Fatalf("event before %s: %q", kind, ev.kind)
+		}
+	}
+}
+
 // quiet reports whether any event arrives within d.
 func (s *stream) quiet(d time.Duration) bool {
 	select {
@@ -190,10 +206,7 @@ func TestWatchCommandEvent(t *testing.T) {
 	if code, body := do(t, srv, "POST", "/antennas", `{"left":0.5}`); code != http.StatusOK {
 		t.Fatalf("antennas: %d %s", code, body)
 	}
-	ev := s.next(t)
-	if ev.kind != "command" {
-		t.Fatalf("event after move: %q", ev.kind)
-	}
+	ev := s.nextKind(t, "command")
 	var cmd struct {
 		T       float64            `json:"t"`
 		Kind    string             `json:"kind"`
@@ -255,9 +268,7 @@ func TestWatchSkipsDrivenMotors(t *testing.T) {
 	if code, body := do(t, srv, "POST", "/antennas", `{"left":0.5}`); code != http.StatusOK {
 		t.Fatalf("antennas: %d %s", code, body)
 	}
-	if ev := s.next(t); ev.kind != "command" {
-		t.Fatalf("event after move: %q", ev.kind)
-	}
+	s.nextKind(t, "command")
 
 	time.Sleep(3 * watchEvery) // let any poll already in flight land
 	mark := f.pollCount()
@@ -279,10 +290,7 @@ func TestWatchSkipsDrivenMotors(t *testing.T) {
 	// A state event names only what it measured, so a driven motor cannot arrive
 	// as a stale reading that looks current.
 	f.move(rightAntenna, 2100)
-	ev := s.next(t)
-	if ev.kind != "state" {
-		t.Fatalf("event after limp drift: %q", ev.kind)
-	}
+	ev := s.nextKind(t, "state")
 	var snap struct {
 		Motors []robot.Sample `json:"motors"`
 	}
@@ -312,10 +320,7 @@ func TestWatchTorqueOneAntennaKeepsOtherWatched(t *testing.T) {
 
 	time.Sleep(3 * watchEvery)
 	f.move(leftAntenna, 2000+4*watchDeadband)
-	ev := s.next(t)
-	if ev.kind != "state" {
-		t.Fatalf("event after limp drift: %q", ev.kind)
-	}
+	ev := s.nextKind(t, "state")
 	var snap struct {
 		Motors []robot.Sample `json:"motors"`
 	}
@@ -329,6 +334,59 @@ func TestWatchTorqueOneAntennaKeepsOtherWatched(t *testing.T) {
 	}
 }
 
+// The watcher's limp model is what makes a motor feel being touched, so it
+// reaches the client: once for every motor on subscribe, then for the motors a
+// torque change actually touched.
+func TestWatchTorqueEvent(t *testing.T) {
+	f := &watchFake{positions: map[byte]int32{rightAntenna: 2000, leftAntenna: 2000}}
+	srv := newTestServer(f)
+	defer srv.Close()
+
+	resp, s := watch(t, srv)
+	defer resp.Body.Close()
+	s.next(t) // baseline state
+
+	ev := s.next(t)
+	if ev.kind != "torque" {
+		t.Fatalf("second event: %q", ev.kind)
+	}
+	var tor struct {
+		T      float64         `json:"t"`
+		Motors map[string]bool `json:"motors"`
+	}
+	if err := json.Unmarshal([]byte(ev.data), &tor); err != nil {
+		t.Fatal(err)
+	}
+	if len(tor.Motors) != len(robot.Motors) {
+		t.Fatalf("subscribe torque covers %d motors, want all %d", len(tor.Motors), len(robot.Motors))
+	}
+	for _, on := range tor.Motors {
+		if on {
+			t.Fatal("an unknown torque state starts limp")
+		}
+	}
+
+	if code, body := do(t, srv, "POST", "/antennas/torque", `{"right":true}`); code != http.StatusOK {
+		t.Fatalf("torque: %d %s", code, body)
+	}
+	ev = s.next(t)
+	if ev.kind != "torque" {
+		t.Fatalf("event after torque change: %q", ev.kind)
+	}
+	var change struct {
+		Motors map[string]bool `json:"motors"`
+	}
+	if err := json.Unmarshal([]byte(ev.data), &change); err != nil {
+		t.Fatal(err)
+	}
+	if !change.Motors["17"] {
+		t.Fatalf("right antenna not reported powered: %s", ev.data)
+	}
+	if _, named := change.Motors["18"]; named {
+		t.Fatalf("untouched antenna reported: %s", ev.data)
+	}
+}
+
 // A limp joint drifting past the deadband reaches the client; drift within it
 // does not.
 func TestWatchLimpDrift(t *testing.T) {
@@ -338,7 +396,8 @@ func TestWatchLimpDrift(t *testing.T) {
 
 	resp, s := watch(t, srv)
 	defer resp.Body.Close()
-	s.next(t) // baseline
+	s.next(t)               // baseline
+	s.nextKind(t, "torque") // the subscribe torque report, not a drift
 
 	f.move(bodyID, 2000+watchDeadband)
 	if !s.quiet(3 * watchEvery) {

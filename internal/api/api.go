@@ -26,10 +26,10 @@ type Actuator interface {
 	Scan() []robot.State
 	SetTorque(id byte, on bool) error
 	PresentPosition(id byte) (int32, error)
-	MoveRad(id byte, rad float64, velocity, acceleration uint32) error
+	MoveRad(id byte, rad float64, duration time.Duration) (time.Duration, error)
 	WaitSettled(id byte, tol int32, timeout time.Duration) (int32, error)
 	HeadPresent() ([7]float64, error)
-	HeadMoveInterp(q [7]float64, velocity, acceleration uint32, duration, step time.Duration) ([]robot.Nudge, error)
+	HeadMove(q [7]float64, duration time.Duration) ([]robot.Nudge, error)
 	HeadResidual(q [7]float64) (int32, error)
 }
 
@@ -224,13 +224,10 @@ const (
 	restStableTicks = 2  // residual drift this small between polls means the head is at rest
 )
 
-// radPerSecPerUnit converts a Dynamixel profile-velocity unit to rad/s.
-const radPerSecPerUnit = 0.229 / 60 * 2 * math.Pi
-
 // Config bounds how fast the daemon moves and how long it waits for a move.
-// A move's speed is derived from its duration, so there is no velocity knob.
+// A move's speed is derived from its duration; VelocityMax is the safety cap
+// applied to the robot at startup.
 type Config struct {
-	VelocityMin     uint32
 	VelocityMax     uint32
 	DefaultDuration time.Duration
 	SettleTolerance float64
@@ -241,38 +238,11 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		VelocityMin:     1,
 		VelocityMax:     100,
 		DefaultDuration: 2 * time.Second,
 		SettleTolerance: 1.5,
 		SettleAllowance: time.Second,
 	}
-}
-
-// planMotion picks a profile velocity so the binding motor covers travel (rad)
-// in about dur, clamped to the configured range, and returns the duration that
-// velocity actually achieves. Clamping the velocity is what clamps the duration:
-// a request faster than VelocityMax or slower than VelocityMin falls back
-// silently and the returned duration says what really happens.
-func (c Config) planMotion(travel float64, dur time.Duration) (uint32, time.Duration) {
-	if dur <= 0 {
-		dur = c.DefaultDuration
-	}
-	if travel <= 0 {
-		return c.VelocityMin, 0
-	}
-	v := uint32(math.Round(travel / dur.Seconds() / radPerSecPerUnit))
-	if v < c.VelocityMin {
-		v = c.VelocityMin
-	}
-	if v > c.VelocityMax {
-		v = c.VelocityMax
-	}
-	if v == 0 {
-		v = 1
-	}
-	teff := time.Duration(travel / (float64(v) * radPerSecPerUnit) * float64(time.Second))
-	return v, teff
 }
 
 // writeDeadline bounds the wait after a single-goal write, whose whole travel is
@@ -292,11 +262,14 @@ type moveRequest struct {
 	Duration float64 `json:"duration"`
 }
 
-// moveSingle drives a group of motors to absolute angles in one profiled write.
-// The speed is derived from the requested duration and the farthest motor, and
-// the settle wait is scaled to the travel, so a long swing is not mistaken for a
-// stall. It returns the duration the move actually takes.
+// moveSingle drives a group of motors to absolute angles, each over dur. The
+// speed is derived from each motor's travel and dur, capped at VelocityMax, so a
+// long swing is not mistaken for a stall. It returns the duration the slowest
+// motor actually took.
 func (s *Server) moveSingle(w http.ResponseWriter, kind string, cmd map[byte]float64, dur time.Duration) (time.Duration, bool) {
+	if dur <= 0 {
+		dur = s.cfg.DefaultDuration
+	}
 	// A goal within one tick of present is not representable; writing it only
 	// enables torque, and the firmware servo hunts around it until torque drops.
 	type pending struct{ goal, present int32 }
@@ -311,17 +284,15 @@ func (s *Server) moveSingle(w http.ResponseWriter, kind string, cmd map[byte]flo
 			moves[id] = pending{goal, p}
 		}
 	}
-	var travel float64
-	for id, m := range moves {
-		if d := math.Abs(cmd[id] - robot.TicksToRad(m.present)); d > travel {
-			travel = d
-		}
-	}
-	vel, teff := s.cfg.planMotion(travel, dur)
+	var teff time.Duration
 	for id := range moves {
-		if err := s.robot.MoveRad(id, cmd[id], vel, 0); err != nil {
+		d, err := s.robot.MoveRad(id, cmd[id], dur)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return teff, false
+		}
+		if d > teff {
+			teff = d
 		}
 	}
 	if len(moves) > 0 {
@@ -501,8 +472,6 @@ const (
 	maxRelYaw   = 65 * math.Pi / 180
 	maxBodyYaw  = 160 * math.Pi / 180
 	maxHeadStep = 2.0 // rad; refuse a command that moves any leg further
-
-	interpStep  = 20 * time.Millisecond
 	maxDuration = 10 * time.Second
 )
 
@@ -691,7 +660,7 @@ func (s *Server) moveTo(w http.ResponseWriter, kind string, q [7]float64, goal *
 	}
 	s.watch.powered(robot.HeadIDs[:]...)
 	s.watch.command(kind, goals, dur)
-	nudges, err := s.robot.HeadMoveInterp(q, s.cfg.VelocityMax, 0, dur, interpStep)
+	nudges, err := s.robot.HeadMove(q, dur)
 	if err != nil {
 		s.headGoal = nil
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -946,29 +915,25 @@ func (s *Server) handleSleep(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, out)
 }
 
-// parkAntennas drives both antennas to [right, left] at a speed derived from dur
-// and their travel, then waits for the pair. It returns the name of an antenna
-// that stopped short of goal ("" when both settled), the duration the move takes,
-// and a bus error.
+// parkAntennas drives both antennas to [right, left] over dur, then waits for
+// the pair. It returns the name of an antenna that stopped short of goal (""
+// when both settled), the duration the move takes, and a bus error.
 func (s *Server) parkAntennas(kind string, rad [2]float64, dur time.Duration) (string, time.Duration, error) {
-	ids := [2]byte{rightAntenna, leftAntenna}
-	var travel float64
-	for i, id := range ids {
-		p, err := s.robot.PresentPosition(id)
-		if err != nil {
-			return "", 0, err
-		}
-		if d := math.Abs(rad[i] - robot.TicksToRad(p)); d > travel {
-			travel = d
-		}
+	if dur <= 0 {
+		dur = s.cfg.DefaultDuration
 	}
-	vel, teff := s.cfg.planMotion(travel, dur)
+	ids := [2]byte{rightAntenna, leftAntenna}
 	goals := map[byte]float64{rightAntenna: rad[0], leftAntenna: rad[1]}
 	s.watch.powered(rightAntenna, leftAntenna)
-	s.watch.command(kind, goals, teff)
+	s.watch.command(kind, goals, dur)
+	var teff time.Duration
 	for i, id := range ids {
-		if err := s.robot.MoveRad(id, rad[i], vel, 0); err != nil {
+		d, err := s.robot.MoveRad(id, rad[i], dur)
+		if err != nil {
 			return "", teff, err
+		}
+		if d > teff {
+			teff = d
 		}
 	}
 	deadline := s.cfg.writeDeadline(teff)

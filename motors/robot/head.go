@@ -50,7 +50,10 @@ func (r *Robot) headLimits() ([7]jointRange, error) {
 // headEngage syncs every goal into range and enables torque, so the first real
 // target cannot make a leg jump. present is the true measurement; a leg resting
 // out of range is nudged in and reported, never silently redefined.
-func (r *Robot) headEngage(velocity, acceleration uint32) ([7]float64, []Nudge, error) {
+func (r *Robot) headEngage() ([7]float64, []Nudge, error) {
+	r.mu.Lock()
+	velocity := r.maxVel
+	r.mu.Unlock()
 	present, err := r.HeadPresent()
 	if err != nil {
 		return present, nil, err
@@ -61,7 +64,7 @@ func (r *Robot) headEngage(velocity, acceleration uint32) ([7]float64, []Nudge, 
 	}
 	var nudges []Nudge
 	for i, id := range HeadIDs {
-		if err := r.SetProfile(id, velocity, acceleration); err != nil {
+		if err := r.SetProfile(id, velocity, 0); err != nil {
 			return present, nil, err
 		}
 		raw := RadToTicks(present[i])
@@ -82,13 +85,20 @@ func (r *Robot) headEngage(velocity, acceleration uint32) ([7]float64, []Nudge, 
 	return present, nudges, nil
 }
 
-// HeadMoveInterp glides the head to q over duration, writing interpolated goals
-// every step. The legs drive one rigid plate, so a single large goal would let
-// them move at different rates and bind; fine steps keep every intermediate
-// near a valid pose. duration is the speed control, so velocity must be high
-// enough to track the ramp rather than lag it. Every goal is clamped in range.
-func (r *Robot) HeadMoveInterp(q [7]float64, velocity, acceleration uint32, duration, step time.Duration) ([]Nudge, error) {
-	present, nudges, err := r.headEngage(velocity, acceleration)
+// defaultHeadStep is the goal-write interval of a head glide: 50 Hz leaves the
+// bus comfortable at 7 packets a tick and keeps each intermediate pose within a
+// few ticks of the last.
+const defaultHeadStep = 20 * time.Millisecond
+
+// HeadMove glides the head to q over duration, writing interpolated goals every
+// 20 ms. The legs drive one rigid plate, so a single large goal would let them
+// move at different rates and bind; fine steps keep every intermediate near a
+// valid pose. duration is the speed control, so the profile velocity is the
+// robot-wide cap, high enough to track the ramp rather than lag it. Every goal
+// is clamped in range.
+func (r *Robot) HeadMove(q [7]float64, duration time.Duration) ([]Nudge, error) {
+	step := defaultHeadStep
+	present, nudges, err := r.headEngage()
 	if err != nil {
 		return nudges, err
 	}
@@ -121,7 +131,7 @@ func (r *Robot) HeadMoveInterp(q [7]float64, velocity, acceleration uint32, dura
 }
 
 // HeadResidual reports the worst distance in ticks between the measured head
-// joints and the goal HeadMoveInterp would command for q. A head sagging under gravity
+// joints and the goal HeadMove would command for q. A head sagging under gravity
 // has a real residual, which this reports rather than hides.
 func (r *Robot) HeadResidual(q [7]float64) (int32, error) {
 	lim, err := r.headLimits()

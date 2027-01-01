@@ -4,16 +4,18 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 )
 
 // fakeBus answers register access like a motor would, rejecting goals outside
 // the firmware position limits the way an XL330 reports a limit error.
 type fakeBus struct {
-	min     int32
-	max     int32
-	present int32
-	goals   []int32
-	torque  []bool
+	min      int32
+	max      int32
+	present  int32
+	goals    []int32
+	torque   []bool
+	velocity []uint32
 }
 
 func (f *fakeBus) Close() error    { return nil }
@@ -64,6 +66,10 @@ func (f *fakeBus) WriteU8(_ byte, reg uint16, v byte) error {
 }
 
 func (f *fakeBus) WriteU32(id byte, reg uint16, v uint32) error {
+	if reg == RegProfileVelocity {
+		f.velocity = append(f.velocity, v)
+		return nil
+	}
 	if reg != RegGoalPosition {
 		return nil
 	}
@@ -81,7 +87,7 @@ func TestMoveRadSyncsOutOfRangePresent(t *testing.T) {
 	bus := &fakeBus{min: 0, max: 4095, present: 5147}
 	r := openBus(bus)
 
-	if err := r.MoveRad(18, 0, 20, 0); err != nil {
+	if _, err := r.MoveRad(18, 0, 0); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	want := []int32{4095, RadToTicks(0)}
@@ -95,7 +101,7 @@ func TestMoveRadClampsCommandedGoal(t *testing.T) {
 	bus := &fakeBus{min: 0, max: 4095, present: 2048}
 	r := openBus(bus)
 
-	if err := r.MoveRad(10, TicksToRad(6000), 20, 0); err != nil {
+	if _, err := r.MoveRad(10, TicksToRad(6000), 0); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	if len(bus.goals) != 2 || bus.goals[1] != 4095 {
@@ -108,7 +114,7 @@ func TestMoveRadClampsAntennaToLimit(t *testing.T) {
 	bus := &fakeBus{min: 0, max: 4095, present: 2048}
 	r := openBus(bus)
 
-	if err := r.MoveRad(17, -3.05, 20, 0); err != nil {
+	if _, err := r.MoveRad(17, -3.05, 0); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	if want := RadToTicks(-2.9); len(bus.goals) != 2 || bus.goals[1] != want {
@@ -122,7 +128,7 @@ func TestSetLimitWidensRange(t *testing.T) {
 	r := openBus(bus)
 
 	r.SetLimit(17, -math.Pi, math.Pi)
-	if err := r.MoveRad(17, -3.05, 20, 0); err != nil {
+	if _, err := r.MoveRad(17, -3.05, 0); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	if want := RadToTicks(-3.05); len(bus.goals) != 2 || bus.goals[1] != want {
@@ -135,11 +141,48 @@ func TestMoveRadInRangeUnchanged(t *testing.T) {
 	bus := &fakeBus{min: 0, max: 4095, present: 2048}
 	r := openBus(bus)
 
-	if err := r.MoveRad(18, TicksToRad(2500), 20, 0); err != nil {
+	if _, err := r.MoveRad(18, TicksToRad(2500), 0); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	want := []int32{2048, 2500}
 	if len(bus.goals) != len(want) || bus.goals[0] != want[0] || bus.goals[1] != want[1] {
 		t.Fatalf("goals %v, want %v", bus.goals, want)
+	}
+}
+
+// A duration is the speed knob: the profile velocity is derived from the travel
+// it must cover, and the returned duration says what the cap achieved.
+func TestMoveRadDerivesVelocityFromDuration(t *testing.T) {
+	bus := &fakeBus{min: 0, max: 4095, present: 2048}
+	r := openBus(bus)
+
+	teff, err := r.MoveRad(18, TicksToRad(2500), 2*time.Second)
+	if err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	// 452 ticks = 0.693 rad in 2 s is 0.346 rad/s = 14 units.
+	if len(bus.velocity) != 1 || bus.velocity[0] != 14 {
+		t.Fatalf("velocity %v, want 14", bus.velocity)
+	}
+	if d := teff.Seconds(); d < 1.9 || d > 2.1 {
+		t.Fatalf("effective duration %v, want ~2s", teff)
+	}
+}
+
+// A duration slower than one velocity unit allows falls back to the slowest
+// speed, and the returned duration reports the slower truth.
+func TestMoveRadClampsSlowDuration(t *testing.T) {
+	bus := &fakeBus{min: 0, max: 4095, present: 2048}
+	r := openBus(bus)
+
+	teff, err := r.MoveRad(18, TicksToRad(2500), time.Hour)
+	if err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if len(bus.velocity) != 1 || bus.velocity[0] != 1 {
+		t.Fatalf("velocity %v, want the minimum 1", bus.velocity)
+	}
+	if teff < 28*time.Second || teff > 30*time.Second {
+		t.Fatalf("clamped duration %v, want ~29s", teff)
 	}
 }
